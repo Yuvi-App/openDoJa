@@ -48,6 +48,7 @@ public final class DoJaRuntime {
             java.lang.Math.max(0, opendoja.host.OpenDoJaLaunchArgs.getInt(opendoja.host.OpenDoJaLaunchArgs.INPUT_KEY_REPEAT_RELEASE_DEBOUNCE_MS));
     private static final int TOUCH_PRESSED_EVENT = 67;
     private static final int TOUCH_RELEASED_EVENT = 68;
+    private static final long CALLBACK_FALLBACK_DELAY_MS = 50L;
     private static final Map<Integer, HostControlAction> DEFAULT_KEYBOARD_ACTIONS =
             HostKeybindProfile.defaults().keyboardActionsByKeyCode();
     private static volatile DoJaRuntime current;
@@ -57,13 +58,15 @@ public final class DoJaRuntime {
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
     private final ReentrantLock surfaceLock = new ReentrantLock(true);
     private final ScheduledExecutorService scheduler;
+    private final ScheduledExecutorService callbackExecutor;
     private final java.util.concurrent.ExecutorService eventExecutor;
     private final java.util.concurrent.ExecutorService renderExecutor;
     // Runtime-posted callbacks let host-side services feed work back onto the
     // same execution model that DoJa titles already use for paint/event code.
-    private final ConcurrentLinkedQueue<Runnable> applicationCallbacks = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<ApplicationCallback> applicationCallbacks = new ConcurrentLinkedQueue<>();
     private final ThreadLocal<Boolean> drainingApplicationCallbacks =
             ThreadLocal.withInitial(() -> false);
+    private final AtomicBoolean callbackFallbackQueued = new AtomicBoolean();
     private final AtomicBoolean renderQueued = new AtomicBoolean();
     // iDKDoja3.5 uses a bounded ScreenUpdater queue. openDoJa has one render slot,
     // so repaint calls that arrive while it is occupied are coalesced and replayed.
@@ -110,6 +113,7 @@ public final class DoJaRuntime {
     private DoJaRuntime(LaunchConfig config) {
         this.config = config;
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> newRuntimeThread(r, "openDoJa-runtime"));
+        this.callbackExecutor = Executors.newSingleThreadScheduledExecutor(r -> newRuntimeThread(r, "openDoJa-callbacks"));
         this.eventExecutor = Executors.newSingleThreadExecutor(r -> newRuntimeThread(r, "MainEventDispatchThread"));
         this.renderExecutor = Executors.newSingleThreadExecutor(r -> newRuntimeThread(r, "openDoJa-render"));
         this.enabledKeypadGroups.add(0);
@@ -287,18 +291,18 @@ public final class DoJaRuntime {
         if (callback == null || shutdown.get()) {
             return;
         }
-        applicationCallbacks.add(callback);
+        applicationCallbacks.add(new ApplicationCallback(callback, System.nanoTime()));
         wakeApplicationCallbacks();
     }
 
     private void wakeApplicationCallbacks() {
         Canvas canvas = currentCanvas;
         if (canvas != null) {
-            // Once a canvas has actually presented from outside the runtime render
-            // worker, queued callbacks can ride that app-owned lock/unlock path.
-            // Forcing requestRender(canvas) after that would inject an extra host
-            // paint into the application's own presentation loop.
+            // Prefer the application's lock/unlock boundaries without injecting a
+            // host paint. Save/load code can stop drawing while waiting for an
+            // audio callback, so keep an independent fallback for a stalled queue.
             if (currentCanvasPresentedByApplication) {
+                scheduleCallbackFallback();
                 return;
             }
             // Non-direct canvas titles still need a render wakeup so the
@@ -312,15 +316,41 @@ public final class DoJaRuntime {
         SwingUtilities.invokeLater(this::drainApplicationCallbacks);
     }
 
+    private void scheduleCallbackFallback() {
+        if (applicationCallbacks.isEmpty() || shutdown.get() || !callbackFallbackQueued.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            callbackExecutor.schedule(() -> {
+                try {
+                    Canvas canvas = currentCanvas;
+                    DesktopSurface surface = canvas == null ? null : getCanvasSurface(canvas);
+                    if (surface == null || !surface.hasActiveGraphicsLock()) {
+                        drainApplicationCallbacks(true);
+                    }
+                } finally {
+                    callbackFallbackQueued.set(false);
+                    scheduleCallbackFallback();
+                }
+            }, CALLBACK_FALLBACK_DELAY_MS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException ignored) {
+            callbackFallbackQueued.set(false);
+        }
+    }
+
     public void drainApplicationCallbacks() {
+        drainApplicationCallbacks(false);
+    }
+
+    private void drainApplicationCallbacks(boolean fallback) {
         awaitVideoPlayback();
         if (shutdown.get() || drainingApplicationCallbacks.get() || videoPlayback != null) {
             return;
         }
         drainingApplicationCallbacks.set(true);
         try {
-            Runnable callback;
-            while ((callback = applicationCallbacks.poll()) != null) {
+            ApplicationCallback callback;
+            while ((callback = pollApplicationCallback(fallback)) != null) {
                 try {
                     callback.run();
                 } catch (Throwable throwable) {
@@ -332,6 +362,25 @@ public final class DoJaRuntime {
             }
         } finally {
             drainingApplicationCallbacks.set(false);
+        }
+    }
+
+    private ApplicationCallback pollApplicationCallback(boolean fallback) {
+        if (!fallback) {
+            return applicationCallbacks.poll();
+        }
+        ApplicationCallback callback = applicationCallbacks.peek();
+        if (callback == null || System.nanoTime() - callback.postedAtNanos()
+                < TimeUnit.MILLISECONDS.toNanos(CALLBACK_FALLBACK_DELAY_MS)) {
+            return null;
+        }
+        return applicationCallbacks.remove(callback) ? callback : null;
+    }
+
+    private record ApplicationCallback(Runnable task, long postedAtNanos) implements Runnable {
+        @Override
+        public void run() {
+            task.run();
         }
     }
 
@@ -457,6 +506,7 @@ public final class DoJaRuntime {
             videoMonitor.notifyAll();
         }
         scheduler.shutdownNow();
+        callbackExecutor.shutdownNow();
         eventExecutor.shutdownNow();
         renderExecutor.shutdownNow();
         JFrame window = frameWindow;
