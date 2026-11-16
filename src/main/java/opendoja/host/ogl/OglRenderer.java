@@ -11,7 +11,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Host-owned software OpenGL ES 1.1 renderer boundary.
+ * Host-owned OpenGL ES 1.1 state and renderer boundary.
  */
 public class OglRenderer {
     private static final int OGL_TEXTURE_UNIT_COUNT = 2;
@@ -41,6 +41,14 @@ public class OglRenderer {
     private final ClipVector normalVectorTemp = new ClipVector();
     private final OglSoftwareRenderer software = new OglSoftwareRenderer(this);
     private final OglHardwareBackend hardware = new OglHardwareBackend(this);
+    private OglTexture softwareTexture0;
+    private OglTexture softwareTexture1;
+    private boolean softwareSample0;
+    private boolean softwareSample1;
+    private final boolean[] softwareAlphaPass = new boolean[256];
+    private int softwareAlphaFunction = -1;
+    private int softwareAlphaReference;
+    private boolean softwareAlphaEnabled;
 
     public OglRenderer(Host host) {
         this.host = Objects.requireNonNull(host, "host");
@@ -1859,10 +1867,253 @@ private float readFloat(byte[] data, int byteOffset) {
     return Float.intBitsToFloat(bits);
 }
 
+void prepareSoftwareDraw() {
+    OglTextureUnit unit0 = ogl.textureUnits[0], unit1 = ogl.textureUnits[1];
+    softwareTexture0 = unit0.enabled(ogl.textures) && !preservesPreviousColor(unit0) ? unit0.boundTexture(ogl.textures) : null;
+    softwareTexture1 = unit1.enabled(ogl.textures) && !preservesPreviousColor(unit1) ? unit1.boundTexture(ogl.textures) : null;
+    softwareSample0 = softwareTexture0 != null && usesTextureSample(unit0);
+    softwareSample1 = softwareTexture1 != null && usesTextureSample(unit1);
+    int reference = Float.floatToIntBits(ogl.alphaRef);
+    if (softwareAlphaFunction != ogl.alphaFunc || softwareAlphaReference != reference
+            || softwareAlphaEnabled != ogl.alphaTestEnabled) {
+        softwareAlphaFunction = ogl.alphaFunc;
+        softwareAlphaReference = reference;
+        softwareAlphaEnabled = ogl.alphaTestEnabled;
+        for (int alpha = 0; alpha < 256; alpha++) softwareAlphaPass[alpha] = passesAlphaTestAlpha(alpha);
+    }
+}
+
+boolean usesSoftwareTextureCoordinate(int unit) {
+    return unit == 0 ? softwareSample0 : softwareSample1;
+}
+
+private static boolean addsConstantRgb(OglTextureUnit unit) {
+    return unit.combineRgb == GraphicsOGL.GL_ADD
+            && unit.operandRgb[0] == GraphicsOGL.GL_SRC_COLOR && unit.operandRgb[1] == GraphicsOGL.GL_SRC_COLOR
+            && ((unit.srcRgb[0] == GraphicsOGL.GL_CONSTANT && unit.srcRgb[1] == GraphicsOGL.GL_PREVIOUS)
+            || (unit.srcRgb[1] == GraphicsOGL.GL_CONSTANT && unit.srcRgb[0] == GraphicsOGL.GL_PREVIOUS));
+}
+
+private static boolean addsConstantAlpha(OglTextureUnit unit) {
+    return unit.combineAlpha == GraphicsOGL.GL_ADD
+            && unit.operandAlpha[0] == GraphicsOGL.GL_SRC_ALPHA && unit.operandAlpha[1] == GraphicsOGL.GL_SRC_ALPHA
+            && ((unit.srcAlpha[0] == GraphicsOGL.GL_CONSTANT && unit.srcAlpha[1] == GraphicsOGL.GL_PREVIOUS)
+            || (unit.srcAlpha[1] == GraphicsOGL.GL_CONSTANT && unit.srcAlpha[0] == GraphicsOGL.GL_PREVIOUS));
+}
+
+private static boolean preservesPreviousColor(OglTextureUnit unit) {
+    if (unit.textureEnvMode != GraphicsOGL.GL_COMBINE || unit.rgbScale != 1 || unit.alphaScale != 1) return false;
+    boolean rgb = (unit.combineRgb == GraphicsOGL.GL_REPLACE && unit.srcRgb[0] == GraphicsOGL.GL_PREVIOUS
+            && unit.operandRgb[0] == GraphicsOGL.GL_SRC_COLOR)
+            || (addsConstantRgb(unit) && (unit.textureEnvColor & 0x00FFFFFF) == 0);
+    boolean alpha = (unit.combineAlpha == GraphicsOGL.GL_REPLACE && unit.srcAlpha[0] == GraphicsOGL.GL_PREVIOUS
+            && unit.operandAlpha[0] == GraphicsOGL.GL_SRC_ALPHA)
+            || (addsConstantAlpha(unit) && (unit.textureEnvColor >>> 24) == 0);
+    return rgb && alpha;
+}
+
+private static int combineArgumentCount(int operation) {
+    return switch (operation) {
+        case GraphicsOGL.GL_REPLACE -> 1;
+        case GraphicsOGL.GL_INTERPOLATE -> 3;
+        case GraphicsOGL.GL_MODULATE, GraphicsOGL.GL_ADD, GraphicsOGL.GL_ADD_SIGNED, GraphicsOGL.GL_SUBTRACT -> 2;
+        default -> 0;
+    };
+}
+
+private static boolean usesTextureSample(OglTextureUnit unit) {
+    if (unit.textureEnvMode != GraphicsOGL.GL_COMBINE) return true;
+    int rgbArguments = combineArgumentCount(unit.combineRgb), alphaArguments = combineArgumentCount(unit.combineAlpha);
+    if (rgbArguments == 0 || alphaArguments == 0) return true;
+    for (int i = 0; i < rgbArguments; i++) {
+        if (unit.srcRgb[i] == GraphicsOGL.GL_TEXTURE) return true;
+    }
+    for (int i = 0; i < alphaArguments; i++) {
+        if (unit.srcAlpha[i] == GraphicsOGL.GL_TEXTURE) return true;
+    }
+    return false;
+}
+
+static final class SpriteScratch {
+    private static final int MAX_CACHED_PIXELS = 65536;
+    int[] left = new int[0], right = new int[0], weight = new int[0];
+    int[] colors = new int[0], rowGeneration = new int[0];
+    java.lang.ref.WeakReference<OglTexture> cachedTexture;
+    int generation, revision, columns, rows, primary, filterMin, filterMag, wrapS, wrapT, textureWidth, textureHeight, format;
+    long originU, originV, extentX, extentY;
+    float u0, v0, u1, v1;
+
+    void ensureColumns(int count) {
+        if (left.length >= count) return;
+        left = new int[count]; right = new int[count]; weight = new int[count];
+    }
+
+    boolean cacheRows(OglTexture texture, int color, int count, int height, long startU, long startV,
+                      long width, long depth, float leftU, float topV, float rightU, float bottomV) {
+        if (texture == null || height <= 0 || (long) count * height > MAX_CACHED_PIXELS) return false;
+        boolean sameTexture = cachedTexture != null && cachedTexture.get() == texture;
+        if (sameTexture && textureWidth == texture.width && textureHeight == texture.height && format == texture.baseFormat
+                && revision == texture.uploadRevision && columns == count && rows == height && primary == color
+                && filterMin == texture.minFilter && filterMag == texture.magFilter && wrapS == texture.wrapS && wrapT == texture.wrapT
+                && originU == startU && originV == startV && extentX == width && extentY == depth
+                && u0 == leftU && v0 == topV && u1 == rightU && v1 == bottomV) return true;
+        if (!sameTexture) cachedTexture = new java.lang.ref.WeakReference<>(texture);
+        revision = texture.uploadRevision; columns = count; rows = height; primary = color;
+        textureWidth = texture.width; textureHeight = texture.height; format = texture.baseFormat;
+        filterMin = texture.minFilter; filterMag = texture.magFilter; wrapS = texture.wrapS; wrapT = texture.wrapT;
+        originU = startU; originV = startV; extentX = width; extentY = depth;
+        u0 = leftU; v0 = topV; u1 = rightU; v1 = bottomV;
+        if (colors.length < count * height) colors = new int[count * height];
+        if (rowGeneration.length < height) rowGeneration = new int[height];
+        if (++generation == 0) { Arrays.fill(rowGeneration, 0); generation = 1; }
+        return true;
+    }
+}
+
+boolean drawSoftwareSprite(RasterVertex[] vertices, int[] pixels, float[] depth, Rectangle clip,
+                            int width, int height, SpriteScratch scratch) {
+    RasterVertex a = vertices[0], b = vertices[1], c = vertices[2], d = vertices[3];
+    long ax = Math.round((double) a.x * 256), ay = Math.round((double) a.y * 256);
+    long bx = Math.round((double) b.x * 256), by = Math.round((double) b.y * 256);
+    long cx = Math.round((double) c.x * 256), cy = Math.round((double) c.y * 256);
+    long dx = Math.round((double) d.x * 256), dy = Math.round((double) d.y * 256);
+    if (ogl.cullFaceEnabled || (ogl.lightingEnabled() && ogl.lightModelTwoSide)
+            || (ogl.depthEnabled() && ogl.depthFunc != GraphicsOGL.GL_ALWAYS)
+            || softwareTexture1 != null || (softwareTexture0 != null && ogl.textureUnits[0].textureEnvMode != GraphicsOGL.GL_MODULATE)
+            || a.color != b.color || a.color != c.color || a.color != d.color
+            || a.reciprocalW != b.reciprocalW || a.reciprocalW != c.reciprocalW || a.reciprocalW != d.reciprocalW
+            || a.depth != b.depth || a.depth != c.depth || a.depth != d.depth
+            || ax != bx || cx != dx || ay != cy || by != dy
+            || a.u != b.u || c.u != d.u || a.v != c.v || b.v != d.v
+            || a.clipW <= 0 || b.clipW <= 0 || c.clipW <= 0 || d.clipW <= 0
+            || ((clipCode(a) | clipCode(b) | clipCode(c) | clipCode(d)) & 48) != 0) return false;
+    if (ax == cx || ay == by) return false;
+    long leftBound = Math.max(ogl.viewportX, (Math.min(ax, cx) + 127) >> 8);
+    long rightBound = Math.min((long) ogl.viewportX + ogl.viewportWidth - 1, (Math.max(ax, cx) - 129) >> 8);
+    long topBound = Math.max((long) height - ogl.viewportY - ogl.viewportHeight, (Math.min(ay, by) + 127) >> 8);
+    long bottomBound = Math.min((long) height - ogl.viewportY - 1, (Math.max(ay, by) - 129) >> 8);
+    int left = (int) Math.min(width, Math.max(0, leftBound));
+    int right = (int) Math.max(-1, Math.min(width - 1L, rightBound));
+    int top = (int) Math.min(height, Math.max(0, topBound));
+    int bottom = (int) Math.max(-1, Math.min(height - 1L, bottomBound));
+    if (clip != null) {
+        left = Math.max(left, clip.x); right = Math.min(right, clip.x + clip.width - 1);
+        top = Math.max(top, clip.y); bottom = Math.min(bottom, clip.y + clip.height - 1);
+    }
+    if (left > right || top > bottom) return true;
+    OglTexture texture = softwareTexture0;
+    boolean linear = texture != null && (texture.minFilter == GraphicsOGL.GL_LINEAR || texture.magFilter == GraphicsOGL.GL_LINEAR);
+    int columns = right - left + 1;
+    if (texture != null) {
+        scratch.ensureColumns(columns);
+        double step = ((double) c.u - a.u) * 256 / (cx - ax);
+        double u = a.u + ((long) left * 256 + 128 - ax) * ((double) c.u - a.u) / (cx - ax);
+        for (int x = 0; x < columns; x++, u += step) {
+            float coordinate = OglTexture.wrapCoordinate((float) u, texture.wrapS);
+            if (linear) {
+                float position = coordinate * texture.width - 0.5f;
+                int base = position < 0 ? -1 : (int) position;
+                scratch.left[x] = OglTexture.addressTexel(base, texture.width, texture.wrapS);
+                scratch.right[x] = OglTexture.addressTexel(base + 1, texture.width, texture.wrapS);
+                scratch.weight[x] = (int) ((position - base) * 256 + 0.5f);
+            } else {
+                scratch.left[x] = Math.min((int) (coordinate * texture.width), texture.width - 1);
+            }
+        }
+    }
+    double stepV = ((double) b.v - a.v) * 256 / (by - ay);
+    double v = a.v + ((long) top * 256 + 128 - ay) * ((double) b.v - a.v) / (by - ay);
+    boolean blendEnabled = ogl.blendCapEnabled, depthWrite = ogl.depthEnabled() && ogl.depthMask;
+    int primary = a.color;
+    if (texture == null) {
+        if (!softwareAlphaPass[primary >>> 24]) return true;
+        boolean sourceAlpha = ogl.blendSrcFactor == GraphicsOGL.GL_SRC_ALPHA
+                && ogl.blendDstFactor == GraphicsOGL.GL_ONE_MINUS_SRC_ALPHA;
+        boolean replace = !blendEnabled || (sourceAlpha && (primary >>> 24) == 255)
+                || (ogl.blendSrcFactor == GraphicsOGL.GL_ONE && ogl.blendDstFactor == GraphicsOGL.GL_ZERO);
+        boolean preserve = blendEnabled && sourceAlpha && (primary >>> 24) == 0;
+        if (replace || preserve) {
+            for (int y = top; y <= bottom; y++) {
+                int start = y * width + left;
+                if (replace) Arrays.fill(pixels, start, start + columns, primary);
+                if (depthWrite) Arrays.fill(depth, start, start + columns, a.depth);
+            }
+            return true;
+        }
+    }
+    long firstRow = (Math.min(ay, by) + 127) >> 8;
+    long rowCount = ((Math.max(ay, by) - 129) >> 8) - firstRow + 1;
+    boolean cache = rowCount <= Integer.MAX_VALUE && scratch.cacheRows(texture, primary, columns, (int) rowCount,
+            (long) left * 256 + 128 - ax, firstRow * 256 + 128 - ay, cx - ax, by - ay, a.u, a.v, c.u, b.v);
+    for (int y = top; y <= bottom; y++, v += stepV) {
+        int cacheRow = cache ? (int) (y - firstRow) : 0;
+        boolean cached = cache && scratch.rowGeneration[cacheRow] == scratch.generation;
+        int cacheOffset = cacheRow * columns;
+        int row0 = 0, row1 = 0, weightY = 0;
+        if (texture != null && !cached) {
+            float coordinate = OglTexture.wrapCoordinate((float) v, texture.wrapT);
+            if (linear) {
+                float position = coordinate * texture.height - 0.5f;
+                int base = position < 0 ? -1 : (int) position;
+                row0 = OglTexture.addressTexel(base, texture.height, texture.wrapT) * texture.width;
+                row1 = OglTexture.addressTexel(base + 1, texture.height, texture.wrapT) * texture.width;
+                weightY = (int) ((position - base) * 256 + 0.5f);
+            } else {
+                row0 = Math.min((int) (coordinate * texture.height), texture.height - 1) * texture.width;
+            }
+        }
+        int offset = y * width + left;
+        for (int x = 0; x < columns; x++, offset++) {
+            int color = cached ? scratch.colors[cacheOffset + x] : primary;
+            if (texture != null && !cached) {
+                int l = scratch.left[x];
+                if (linear) {
+                    int r = scratch.right[x];
+                    color = OglTexture.bilinearColor(texture.pixels[row0 + l], texture.pixels[row0 + r],
+                            texture.pixels[row1 + l], texture.pixels[row1 + r], scratch.weight[x], weightY);
+                } else color = texture.pixels[row0 + l];
+                if (primary != 0xFFFFFFFF) color = applyModulateTextureFunction(primary, color, texture.baseFormat);
+            }
+            if (cache && !cached) scratch.colors[cacheOffset + x] = color;
+            if (!softwareAlphaPass[color >>> 24]) continue;
+            pixels[offset] = blendEnabled ? blend(color, pixels[offset], ogl.blendSrcFactor, ogl.blendDstFactor) : color;
+            if (depthWrite) depth[offset] = a.depth;
+        }
+        if (cache && !cached) scratch.rowGeneration[cacheRow] = scratch.generation;
+    }
+    return true;
+}
+
 void drawRasterTriangle(RasterVertex v0, RasterVertex v1, RasterVertex v2, int[] pixels, float[] depthBuffer,
+                        Rectangle clip, int width, int height, RasterVertex[] clipInput, RasterVertex[] clipScratch,
+                        RasterVertex project0, RasterVertex project1, RasterVertex project2) {
+    processRasterTriangle(v0, v1, v2, null, pixels, depthBuffer, clip, width, height,
+            clipInput, clipScratch, project0, project1, project2);
+}
+
+void prepareRasterTriangle(RasterVertex v0, RasterVertex v1, RasterVertex v2, TriangleBatch batch,
+                           Rectangle clip, int width, int height, RasterVertex[] clipInput, RasterVertex[] clipScratch,
+                           RasterVertex project0, RasterVertex project1, RasterVertex project2) {
+    processRasterTriangle(v0, v1, v2, batch, null, null, clip, width, height,
+            clipInput, clipScratch, project0, project1, project2);
+}
+
+private void submitProjectedTriangle(TriangleBatch batch, RasterVertex v0, RasterVertex v1, RasterVertex v2,
+                                     int[] pixels, float[] depths, Rectangle clip, int width, int height) {
+    if (batch != null) batch.add(v0, v1, v2, clip, width, height);
+    else rasterizeProjectedTriangle(v0, v1, v2, pixels, depths, clip, width, height);
+}
+
+private void processRasterTriangle(RasterVertex v0, RasterVertex v1, RasterVertex v2, TriangleBatch batch, int[] pixels, float[] depthBuffer,
                                 Rectangle clip, int width, int height, RasterVertex[] clipInput,
                                 RasterVertex[] clipScratch, RasterVertex project0, RasterVertex project1,
                                 RasterVertex project2) {
+    int code0 = clipCode(v0), code1 = clipCode(v1), code2 = clipCode(v2);
+    if ((code0 & code1 & code2) != 0) return;
+    if ((code0 | code1 | code2) == 0) {
+        submitProjectedTriangle(batch, v0, v1, v2, pixels, depthBuffer, clip, width, height);
+        return;
+    }
     RasterVertex[] input = clipInput;
     RasterVertex[] scratch = clipScratch;
     input[0].copyFrom(v0);
@@ -1880,7 +2131,7 @@ void drawRasterTriangle(RasterVertex v0, RasterVertex v1, RasterVertex v2, int[]
     }
     RasterVertex first = input[0];
     for (int i = 1; i + 1 < count; i++) {
-        rasterizeProjectedTriangle(projectClipVertex(project0, first),
+        submitProjectedTriangle(batch, projectClipVertex(project0, first),
                 projectClipVertex(project1, input[i]),
                 projectClipVertex(project2, input[i + 1]),
                 pixels,
@@ -1889,6 +2140,17 @@ void drawRasterTriangle(RasterVertex v0, RasterVertex v1, RasterVertex v2, int[]
                 width,
                 height);
     }
+}
+
+private static int clipCode(RasterVertex vertex) {
+    int code = 0;
+    if (vertex.clipX < -vertex.clipW) code |= 1;
+    if (vertex.clipX > vertex.clipW) code |= 2;
+    if (vertex.clipY < -vertex.clipW) code |= 4;
+    if (vertex.clipY > vertex.clipW) code |= 8;
+    if (vertex.clipZ < -vertex.clipW) code |= 16;
+    if (vertex.clipZ > vertex.clipW) code |= 32;
+    return code;
 }
 
 private int clipPolygonAgainstPlane(RasterVertex[] input, int inputCount, RasterVertex[] output, int plane) {
@@ -1971,104 +2233,291 @@ float viewportY(float ndcY) {
     return host.surface().height() - bottomLeftY;
 }
 
+private PreparedTriangle immediateTriangle;
+
 private void rasterizeProjectedTriangle(RasterVertex v0, RasterVertex v1, RasterVertex v2, int[] pixels, float[] depthBuffer,
                                         Rectangle clip, int width, int height) {
-    if (isCulled(v0, v1, v2)) {
-        return;
-    }
-    float area = edge(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
-    if (Math.abs(area) < 0.0001f) {
-        return;
-    }
-    boolean useBackColor = ogl.lightModelTwoSide && !isFrontFacing(v0, v1, v2);
-    int minX = clamp((int) Math.floor(Math.min(v0.x, Math.min(v1.x, v2.x))), 0, width - 1);
-    int maxX = clamp((int) Math.ceil(Math.max(v0.x, Math.max(v1.x, v2.x))), 0, width - 1);
-    int minY = clamp((int) Math.floor(Math.min(v0.y, Math.min(v1.y, v2.y))), 0, height - 1);
-    int maxY = clamp((int) Math.ceil(Math.max(v0.y, Math.max(v1.y, v2.y))), 0, height - 1);
-    if (clip != null) {
-        minX = Math.max(minX, clip.x);
-        minY = Math.max(minY, clip.y);
-        maxX = Math.min(maxX, clip.x + clip.width - 1);
-        maxY = Math.min(maxY, clip.y + clip.height - 1);
-    }
-    if (minX > maxX || minY > maxY) {
-        return;
-    }
-    float inverseArea = 1f / area;
-    float reciprocalW0 = v0.reciprocalW;
-    float reciprocalW1 = v1.reciprocalW;
-    float reciprocalW2 = v2.reciprocalW;
-    OglTextureUnit unit0 = ogl.textureUnits[0], unit1 = ogl.textureUnits[1];
-    OglTexture texture = unit0.enabled(ogl.textures) ? unit0.boundTexture(ogl.textures) : null;
-    OglTexture texture1 = unit1.enabled(ogl.textures) ? unit1.boundTexture(ogl.textures) : null;
-    boolean texturing = texture != null;
-    boolean depthEnabled = ogl.depthEnabled();
-    boolean blendEnabled = ogl.blendCapEnabled;
-    boolean depthWriteEnabled = ogl.depthMask && depthEnabled;
-    float startX = minX + 0.5f;
-    float startY = minY + 0.5f;
-    float edge0Row = edge(v1.x, v1.y, v2.x, v2.y, startX, startY);
-    float edge1Row = edge(v2.x, v2.y, v0.x, v0.y, startX, startY);
-    float edge2Row = edge(v0.x, v0.y, v1.x, v1.y, startX, startY);
-    float edge0StepX = v2.y - v1.y;
-    float edge1StepX = v0.y - v2.y;
-    float edge2StepX = v1.y - v0.y;
-    float edge0StepY = v1.x - v2.x;
-    float edge1StepY = v2.x - v0.x;
-    float edge2StepY = v0.x - v1.x;
-    for (int y = minY; y <= maxY; y++) {
-        float edge0Value = edge0Row;
-        float edge1Value = edge1Row;
-        float edge2Value = edge2Row;
-        for (int x = minX; x <= maxX; x++) {
-            float w0 = edge0Value * inverseArea;
-            float w1 = edge1Value * inverseArea;
-            float w2 = edge2Value * inverseArea;
-            edge0Value += edge0StepX;
-            edge1Value += edge1StepX;
-            edge2Value += edge2StepX;
-            if (w0 < 0f || w1 < 0f || w2 < 0f) {
-                continue;
-            }
-            float depth = (w0 * v0.depth) + (w1 * v1.depth) + (w2 * v2.depth);
-            int offset = (y * width) + x;
-            if (!passesDepth(depth, depthBuffer[offset])) {
-                continue;
-            }
-            float denominator = Math.max(0.000001f,
-                    (w0 * reciprocalW0) + (w1 * reciprocalW1) + (w2 * reciprocalW2));
-            float u;
-            float v;
-            if (texturing) {
-                u = ((w0 * v0.u * reciprocalW0) + (w1 * v1.u * reciprocalW1) + (w2 * v2.u * reciprocalW2)) / denominator;
-                v = ((w0 * v0.v * reciprocalW0) + (w1 * v1.v * reciprocalW1) + (w2 * v2.v * reciprocalW2)) / denominator;
-            } else {
-                u = 0f;
-                v = 0f;
-            }
-            int primaryColor = interpolateColor(v0, v1, v2, w0, w1, w2, denominator, useBackColor);
-            int sampled = texturing ? texture.sample(u, v) : 0xFFFFFFFF;
-            int fragmentColor = applyTextureEnvironment(unit0, primaryColor, primaryColor, sampled, texture);
-            if (texture1 != null) {
-                float u1 = ((w0 * v0.u1 * reciprocalW0) + (w1 * v1.u1 * reciprocalW1) + (w2 * v2.u1 * reciprocalW2)) / denominator;
-                float v1coord = ((w0 * v0.v1 * reciprocalW0) + (w1 * v1.v1 * reciprocalW1) + (w2 * v2.v1 * reciprocalW2)) / denominator;
-                fragmentColor = applyTextureEnvironment(unit1, primaryColor, fragmentColor, texture1.sample(u1, v1coord), texture1);
-            }
-            if (!passesAlphaTest(fragmentColor)) {
-                continue;
-            }
-            int blended = blendEnabled
-                    ? blend(fragmentColor, pixels[offset], ogl.blendSrcFactor, ogl.blendDstFactor)
-                    : fragmentColor;
-            pixels[offset] = blended;
-            if (depthWriteEnabled) {
-                depthBuffer[offset] = depth;
-            }
+    if (immediateTriangle == null) immediateTriangle = new PreparedTriangle();
+    immediateTriangle.prepare(v0, v1, v2, clip, width, height);
+    rasterizePreparedTriangle(immediateTriangle, pixels, depthBuffer, clip, width);
+}
+
+final class PreparedTriangle {
+    boolean valid, texturedSpan;
+    int spanBlend;
+    float depth0, depth1, depth2;
+    long e0Row, e1Row, e2Row, step0X, step0Y, step1X, step1Y, step2X, step2Y, bias0, bias1, bias2;
+    boolean sample0, sample1, depthEnabled, depthWrite, blendEnabled, affine, constantColor;
+    int minX, maxX, minY, maxY, c2;
+    double inverseArea, q0, q1, q2, dq, dz;
+    double u0, u1, u2, du, uvV0, uvV1, uvV2, dv;
+    double s0, s1, s2, ds, t0, t1, t2, dt;
+    double r0, r1, r2, dr, g0, g1, g2, dg;
+    double blue0, blue1, blue2, db, a0, a1, a2, da;
+    void prepare(RasterVertex v0, RasterVertex v1, RasterVertex v2, Rectangle clip, int width, int height) {
+        depth0 = v0.depth; depth1 = v1.depth; depth2 = v2.depth;
+        valid = false;
+        if (isCulled(v0, v1, v2)) return;
+        long x0 = Math.round((double) v0.x * 256); long y0 = Math.round((double) v0.y * 256);
+        long x1 = Math.round((double) v1.x * 256); long y1 = Math.round((double) v1.y * 256);
+        long x2 = Math.round((double) v2.x * 256); long y2 = Math.round((double) v2.y * 256);
+        long area = fixedEdge(x0, y0, x1, y1, x2, y2);
+        if (area == 0) return;
+        long sign = area > 0 ? 1 : -1;
+        boolean useBackColor = ogl.lightModelTwoSide && !isFrontFacing(v0, v1, v2);
+        minX = (int) Math.max(0, (Math.min(x0, Math.min(x1, x2)) + 127) >> 8);
+        maxX = (int) Math.min(width - 1, (Math.max(x0, Math.max(x1, x2)) - 128) >> 8);
+        minY = (int) Math.max(0, (Math.min(y0, Math.min(y1, y2)) + 127) >> 8);
+        maxY = (int) Math.min(height - 1, (Math.max(y0, Math.max(y1, y2)) - 128) >> 8);
+        if (clip != null) {
+            minX = Math.max(minX, clip.x); minY = Math.max(minY, clip.y);
+            maxX = Math.min(maxX, clip.x + clip.width - 1); maxY = Math.min(maxY, clip.y + clip.height - 1);
         }
-        edge0Row += edge0StepY;
-        edge1Row += edge1StepY;
-        edge2Row += edge2StepY;
+        if (minX > maxX || minY > maxY) return;
+        inverseArea = 1.0 / (area * sign);
+        long sampleX = ((long) minX << 8) + 128; long sampleY = ((long) minY << 8) + 128;
+        e0Row = sign * fixedEdge(x1, y1, x2, y2, sampleX, sampleY);
+        e1Row = sign * fixedEdge(x2, y2, x0, y0, sampleX, sampleY);
+        e2Row = sign * fixedEdge(x0, y0, x1, y1, sampleX, sampleY);
+        step0X = sign * (y2 - y1) * 256; step0Y = sign * (x1 - x2) * 256;
+        step1X = sign * (y0 - y2) * 256; step1Y = sign * (x2 - x0) * 256;
+        step2X = sign * (y1 - y0) * 256; step2Y = sign * (x0 - x1) * 256;
+        bias0 = topLeftEdge(sign * (x2 - x1), sign * (y2 - y1)) ? 0 : -1;
+        bias1 = topLeftEdge(sign * (x0 - x2), sign * (y0 - y2)) ? 0 : -1;
+        bias2 = topLeftEdge(sign * (x1 - x0), sign * (y1 - y0)) ? 0 : -1;
+        OglTextureUnit unit0 = ogl.textureUnits[0];
+        OglTexture texture0 = softwareTexture0, texture1 = softwareTexture1;
+        sample0 = softwareSample0; sample1 = softwareSample1;
+        depthEnabled = ogl.depthEnabled(); depthWrite = depthEnabled && ogl.depthMask;
+        blendEnabled = ogl.blendCapEnabled;
+        affine = v0.reciprocalW == v1.reciprocalW && v1.reciprocalW == v2.reciprocalW;
+        int c0 = useBackColor ? v0.backColor : v0.color;
+        int c1 = useBackColor ? v1.backColor : v1.color;
+        c2 = useBackColor ? v2.backColor : v2.color;
+        constantColor = ogl.shadeModel == GraphicsOGL.GL_FLAT || (c0 == c1 && c1 == c2);
+        spanBlend = !blendEnabled ? 0
+                : ogl.blendSrcFactor == GraphicsOGL.GL_SRC_ALPHA && ogl.blendDstFactor == GraphicsOGL.GL_ONE_MINUS_SRC_ALPHA ? 1
+                : ogl.blendSrcFactor == GraphicsOGL.GL_ONE && ogl.blendDstFactor == GraphicsOGL.GL_ONE ? 2 : -1;
+        texturedSpan = spanBlend >= 0 && sample0 && texture1 == null && (texture0.baseFormat == GraphicsOGL.GL_RGBA || texture0.baseFormat == GraphicsOGL.GL_RGB)
+                && unit0.textureEnvMode == GraphicsOGL.GL_MODULATE && depthEnabled && ogl.depthFunc == GraphicsOGL.GL_LESS;
+        double dw0 = step0X * inverseArea; double dw1 = step1X * inverseArea; double dw2 = step2X * inverseArea;
+        q0 = affine ? 1 : v0.reciprocalW; q1 = affine ? 1 : v1.reciprocalW; q2 = affine ? 1 : v2.reciprocalW;
+        dq = affine ? 0 : dw0 * q0 + dw1 * q1 + dw2 * q2;
+        dz = dw0 * v0.depth + dw1 * v1.depth + dw2 * v2.depth;
+        u0 = v0.u * q0; u1 = v1.u * q1; u2 = v2.u * q2;
+        du = dw0 * u0 + dw1 * u1 + dw2 * u2;
+        uvV0 = v0.v * q0; uvV1 = v1.v * q1; uvV2 = v2.v * q2;
+        dv = dw0 * uvV0 + dw1 * uvV1 + dw2 * uvV2;
+        s0 = v0.u1 * q0; s1 = v1.u1 * q1; s2 = v2.u1 * q2;
+        ds = dw0 * s0 + dw1 * s1 + dw2 * s2;
+        t0 = v0.v1 * q0; t1 = v1.v1 * q1; t2 = v2.v1 * q2;
+        dt = dw0 * t0 + dw1 * t1 + dw2 * t2;
+        r0 = constantColor ? 0 : ((c0 >>> 16) & 255) * q0; r1 = constantColor ? 0 : ((c1 >>> 16) & 255) * q1; r2 = constantColor ? 0 : ((c2 >>> 16) & 255) * q2;
+        dr = dw0 * r0 + dw1 * r1 + dw2 * r2;
+        g0 = constantColor ? 0 : ((c0 >>> 8) & 255) * q0; g1 = constantColor ? 0 : ((c1 >>> 8) & 255) * q1; g2 = constantColor ? 0 : ((c2 >>> 8) & 255) * q2;
+        dg = dw0 * g0 + dw1 * g1 + dw2 * g2;
+        blue0 = constantColor ? 0 : (c0 & 255) * q0; blue1 = constantColor ? 0 : (c1 & 255) * q1; blue2 = constantColor ? 0 : (c2 & 255) * q2;
+        db = dw0 * blue0 + dw1 * blue1 + dw2 * blue2;
+        a0 = constantColor ? 0 : ((c0 >>> 24) & 255) * q0; a1 = constantColor ? 0 : ((c1 >>> 24) & 255) * q1; a2 = constantColor ? 0 : ((c2 >>> 24) & 255) * q2;
+        da = dw0 * a0 + dw1 * a1 + dw2 * a2;
+        valid = true;
     }
+}
+
+static final class TriangleBatch {
+    private final OglRenderer owner;
+    PreparedTriangle[] triangles = new PreparedTriangle[0];
+    int count;
+    TriangleBatch(OglRenderer owner) { this.owner = owner; }
+    void add(RasterVertex a, RasterVertex b, RasterVertex c, Rectangle clip, int width, int height) {
+        if (count == triangles.length) triangles = Arrays.copyOf(triangles, Math.max(16, count * 2));
+        PreparedTriangle triangle = triangles[count];
+        if (triangle == null) triangles[count] = triangle = owner.new PreparedTriangle();
+        triangle.prepare(a, b, c, clip, width, height);
+        if (triangle.valid) count++;
+    }
+}
+
+void rasterizePreparedTriangle(PreparedTriangle triangle, int[] pixels, float[] depthBuffer, Rectangle clip, int width) {
+    if (!triangle.valid) return;
+    boolean texturedSpan = triangle.texturedSpan;
+    int minX = triangle.minX;
+    int maxX = triangle.maxX;
+    int minY = triangle.minY;
+    int maxY = triangle.maxY;
+    double inverseArea = triangle.inverseArea;
+    long e0Row = triangle.e0Row;
+    long e1Row = triangle.e1Row;
+    long e2Row = triangle.e2Row;
+    long step0X = triangle.step0X;
+    long step0Y = triangle.step0Y;
+    long step1X = triangle.step1X;
+    long step1Y = triangle.step1Y;
+    long step2X = triangle.step2X;
+    long step2Y = triangle.step2Y;
+    long bias0 = triangle.bias0;
+    long bias1 = triangle.bias1;
+    long bias2 = triangle.bias2;
+    OglTextureUnit unit0 = ogl.textureUnits[0], unit1 = ogl.textureUnits[1];
+    OglTexture texture0 = softwareTexture0, texture1 = softwareTexture1;
+    boolean sample0 = triangle.sample0;
+    boolean sample1 = triangle.sample1;
+    boolean depthEnabled = triangle.depthEnabled;
+    boolean depthWrite = triangle.depthWrite;
+    boolean blendEnabled = triangle.blendEnabled;
+    boolean affine = triangle.affine;
+    int c2 = triangle.c2;
+    boolean constantColor = triangle.constantColor;
+    double q0 = triangle.q0;
+    double q1 = triangle.q1;
+    double q2 = triangle.q2;
+    double dq = triangle.dq;
+    double dz = triangle.dz;
+    double u0 = triangle.u0;
+    double u1 = triangle.u1;
+    double u2 = triangle.u2;
+    double du = triangle.du;
+    double uvV0 = triangle.uvV0;
+    double uvV1 = triangle.uvV1;
+    double uvV2 = triangle.uvV2;
+    double dv = triangle.dv;
+    double s0 = triangle.s0;
+    double s1 = triangle.s1;
+    double s2 = triangle.s2;
+    double ds = triangle.ds;
+    double t0 = triangle.t0;
+    double t1 = triangle.t1;
+    double t2 = triangle.t2;
+    double dt = triangle.dt;
+    double r0 = triangle.r0;
+    double r1 = triangle.r1;
+    double r2 = triangle.r2;
+    double dr = triangle.dr;
+    double g0 = triangle.g0;
+    double g1 = triangle.g1;
+    double g2 = triangle.g2;
+    double dg = triangle.dg;
+    double blue0 = triangle.blue0;
+    double blue1 = triangle.blue1;
+    double blue2 = triangle.blue2;
+    double db = triangle.db;
+    double a0 = triangle.a0;
+    double a1 = triangle.a1;
+    double a2 = triangle.a2;
+    double da = triangle.da;
+    if (clip != null) {
+        minX = Math.max(minX, clip.x); maxX = Math.min(maxX, clip.x + clip.width - 1);
+        minY = Math.max(minY, clip.y); maxY = Math.min(maxY, clip.y + clip.height - 1);
+    }
+    if (minX > maxX || minY > maxY) return;
+    e0Row += (long) (minY - triangle.minY) * step0Y + (long) (minX - triangle.minX) * step0X;
+    e1Row += (long) (minY - triangle.minY) * step1Y + (long) (minX - triangle.minX) * step1X;
+    e2Row += (long) (minY - triangle.minY) * step2Y + (long) (minX - triangle.minX) * step2X;
+    float depth0 = triangle.depth0, depth1 = triangle.depth1, depth2 = triangle.depth2;
+    for (int y = minY; y <= maxY; y++, e0Row += step0Y, e1Row += step1Y, e2Row += step2Y) {
+        int from = 0, to = maxX - minX;
+        long b0 = e0Row + bias0;
+        if (step0X > 0) {
+            if (b0 < 0) from = Math.max(from, (int) Math.min(Integer.MAX_VALUE, (-b0 + step0X - 1) / step0X));
+        } else if (b0 < 0) {
+            continue;
+        } else if (step0X < 0) {
+            to = (int) Math.min(to, b0 / -step0X);
+        }
+        long b1 = e1Row + bias1;
+        if (step1X > 0) {
+            if (b1 < 0) from = Math.max(from, (int) Math.min(Integer.MAX_VALUE, (-b1 + step1X - 1) / step1X));
+        } else if (b1 < 0) {
+            continue;
+        } else if (step1X < 0) {
+            to = (int) Math.min(to, b1 / -step1X);
+        }
+        long b2 = e2Row + bias2;
+        if (step2X > 0) {
+            if (b2 < 0) from = Math.max(from, (int) Math.min(Integer.MAX_VALUE, (-b2 + step2X - 1) / step2X));
+        } else if (b2 < 0) {
+            continue;
+        } else if (step2X < 0) {
+            to = (int) Math.min(to, b2 / -step2X);
+        }
+        if (from > to) continue;
+        double w0 = (e0Row + from * step0X) * inverseArea;
+        double w1 = (e1Row + from * step1X) * inverseArea;
+        double w2 = (e2Row + from * step2X) * inverseArea;
+        double q = affine ? 1 : w0 * q0 + w1 * q1 + w2 * q2;
+        double z = w0 * depth0 + w1 * depth1 + w2 * depth2;
+        double u = w0 * u0 + w1 * u1 + w2 * u2;
+        double v = w0 * uvV0 + w1 * uvV1 + w2 * uvV2;
+        double s = w0 * s0 + w1 * s1 + w2 * s2;
+        double t = w0 * t0 + w1 * t1 + w2 * t2;
+        double r = w0 * r0 + w1 * r1 + w2 * r2;
+        double g = w0 * g0 + w1 * g1 + w2 * g2;
+        double b = w0 * blue0 + w1 * blue1 + w2 * blue2;
+        double a = w0 * a0 + w1 * a1 + w2 * a2;
+        int offset = y * width + minX + from;
+        if (texturedSpan) {
+            drawModulatedSpan(pixels, depthBuffer, offset, to - from + 1, texture0, triangle.spanBlend, depthWrite, constantColor, c2,
+                    affine, q, z, u, v, r, g, b, a, dq, dz, du, dv, dr, dg, db, da);
+            continue;
+        }
+        for (int x = from; x <= to; x++, offset++, q += dq, z += dz,
+                u += du, v += dv, s += ds, t += dt, r += dr, g += dg, b += db, a += da) {
+            float depth = (float) z;
+            if (depthEnabled && !passesDepth(depth, depthBuffer[offset])) continue;
+            double reciprocal = affine ? 1 : 1 / q;
+            int primaryColor = constantColor ? c2 : packInterpolatedColor(r * reciprocal, g * reciprocal, b * reciprocal, a * reciprocal);
+            int sampled = sample0 ? texture0.sample((float) (u * reciprocal), (float) (v * reciprocal)) : 0xFFFFFFFF;
+            int color = applyTextureEnvironment(unit0, primaryColor, primaryColor, sampled, texture0);
+            if (texture1 != null) {
+                sampled = sample1 ? texture1.sample((float) (s * reciprocal), (float) (t * reciprocal)) : 0xFFFFFFFF;
+                color = applyTextureEnvironment(unit1, primaryColor, color, sampled, texture1);
+            }
+            if (!softwareAlphaPass[color >>> 24]) continue;
+            pixels[offset] = blendEnabled ? blend(color, pixels[offset], ogl.blendSrcFactor, ogl.blendDstFactor) : color;
+            if (depthWrite) depthBuffer[offset] = depth;
+        }
+    }
+}
+
+private void drawModulatedSpan(int[] pixels, float[] depths, int offset, int length, OglTexture texture, int blendMode,
+                               boolean depthWrite, boolean constantColor, int color, boolean affine,
+                               double q, double z, double u, double v, double r, double g, double b, double a,
+                               double dq, double dz, double du, double dv, double dr, double dg, double db, double da) {
+    int end = offset + length;
+    for (; offset < end; offset++, q += dq, z += dz, u += du, v += dv,
+            r += dr, g += dg, b += db, a += da) {
+        float depth = (float) z;
+        if (!(depth > depths[offset])) continue;
+        double reciprocal = affine ? 1 : 1 / q;
+        int primary = constantColor ? color : packInterpolatedColor(r * reciprocal, g * reciprocal, b * reciprocal, a * reciprocal);
+        int sampled = texture.sample((float) (u * reciprocal), (float) (v * reciprocal));
+        if (texture.baseFormat == GraphicsOGL.GL_RGB) sampled |= 0xFF000000;
+        int fragment = primary == 0xFFFFFFFF ? sampled : modulateRgba(primary, sampled);
+        if (!softwareAlphaPass[fragment >>> 24]) continue;
+        pixels[offset] = blendMode == 1 ? blendSourceAlpha(fragment, pixels[offset])
+                : blendMode == 2 ? addPackedColors(fragment, pixels[offset]) : fragment;
+        if (depthWrite) depths[offset] = depth;
+    }
+}
+
+private static int modulateRgba(int color, int texel) {
+    return (modulateColorChannel(color >>> 24, texel >>> 24) << 24)
+            | (modulateColorChannel((color >>> 16) & 255, (texel >>> 16) & 255) << 16)
+            | (modulateColorChannel((color >>> 8) & 255, (texel >>> 8) & 255) << 8)
+            | modulateColorChannel(color & 255, texel & 255);
+}
+
+private static long fixedEdge(long ax, long ay, long bx, long by, long px, long py) {
+    return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+}
+
+private static boolean topLeftEdge(long dx, long dy) {
+    return dy > 0 || (dy == 0 && dx < 0);
+}
+
+private static int packInterpolatedColor(double red, double green, double blue, double alpha) {
+    return ((int) (alpha + 0.5) << 24) | ((int) (red + 0.5) << 16)
+            | ((int) (green + 0.5) << 8) | (int) (blue + 0.5);
 }
 
 void drawLineLoop(int first, int primitiveCount, OglIndexSource elementIndices, Rectangle clip, int width, int height,
@@ -2133,19 +2582,16 @@ private boolean passesDepth(float incoming, float existing) {
         return true;
     }
     return switch (ogl.depthFunc) {
-        case GraphicsOGL.GL_LESS -> incoming > existing + 0.00001f;
-        case GraphicsOGL.GL_LEQUAL -> incoming >= existing - 0.00001f;
-        case GraphicsOGL.GL_EQUAL -> Math.abs(incoming - existing) <= 0.00001f;
-        case GraphicsOGL.GL_GREATER -> incoming < existing - 0.00001f;
-        case GraphicsOGL.GL_GEQUAL -> incoming <= existing + 0.00001f;
+        case GraphicsOGL.GL_LESS -> incoming > existing;
+        case GraphicsOGL.GL_LEQUAL -> incoming >= existing;
+        case GraphicsOGL.GL_EQUAL -> incoming == existing;
+        case GraphicsOGL.GL_NOTEQUAL -> incoming != existing;
+        case GraphicsOGL.GL_GREATER -> incoming < existing;
+        case GraphicsOGL.GL_GEQUAL -> incoming <= existing;
         case GraphicsOGL.GL_ALWAYS -> true;
         case GraphicsOGL.GL_NEVER -> false;
-        default -> incoming > existing + 0.00001f;
+        default -> incoming > existing;
     };
-}
-
-private boolean passesAlphaTest(int color) {
-    return passesAlphaTestAlpha((color >>> 24) & 0xFF);
 }
 
 private boolean passesAlphaTestAlpha(int alphaByte) {
@@ -2178,45 +2624,18 @@ private static void multiply(ClipVector out, float[] matrix, float x, float y, f
     );
 }
 
-private int interpolateColor(RasterVertex v0, RasterVertex v1, RasterVertex v2,
-                             float w0, float w1, float w2, float denominator, boolean useBackColor) {
-    int c0 = useBackColor ? v0.backColor : v0.color;
-    int c1 = useBackColor ? v1.backColor : v1.color;
-    int c2 = useBackColor ? v2.backColor : v2.color;
-    if (ogl.shadeModel == GraphicsOGL.GL_FLAT) {
-        return c2;
-    }
-    if (c0 == c1 && c1 == c2) {
-        return c0;
-    }
-    float red = interpolateChannel((c0 >>> 16) & 0xFF, (c1 >>> 16) & 0xFF, (c2 >>> 16) & 0xFF,
-            w0, w1, w2, v0.reciprocalW, v1.reciprocalW, v2.reciprocalW, denominator);
-    float green = interpolateChannel((c0 >>> 8) & 0xFF, (c1 >>> 8) & 0xFF, (c2 >>> 8) & 0xFF,
-            w0, w1, w2, v0.reciprocalW, v1.reciprocalW, v2.reciprocalW, denominator);
-    float blue = interpolateChannel(c0 & 0xFF, c1 & 0xFF, c2 & 0xFF,
-            w0, w1, w2, v0.reciprocalW, v1.reciprocalW, v2.reciprocalW, denominator);
-    float alpha = interpolateChannel((c0 >>> 24) & 0xFF, (c1 >>> 24) & 0xFF, (c2 >>> 24) & 0xFF,
-            w0, w1, w2, v0.reciprocalW, v1.reciprocalW, v2.reciprocalW, denominator);
-    return (clamp(Math.round(alpha), 0, 255) << 24)
-            | (clamp(Math.round(red), 0, 255) << 16)
-            | (clamp(Math.round(green), 0, 255) << 8)
-            | clamp(Math.round(blue), 0, 255);
-}
-
-private float interpolateChannel(float c0, float c1, float c2,
-                                 float w0, float w1, float w2,
-                                 float reciprocalW0, float reciprocalW1, float reciprocalW2,
-                                 float denominator) {
-    return ((w0 * c0 * reciprocalW0) + (w1 * c1 * reciprocalW1) + (w2 * c2 * reciprocalW2)) / denominator;
-}
-
 private int applyTextureEnvironment(OglTextureUnit unit, int primaryColor, int previousColor, int sampledColor, OglTexture texture) {
     if (texture == null) {
         return previousColor;
     }
     int baseFormat = texture.baseFormat();
     if (unit.textureEnvMode == GraphicsOGL.GL_MODULATE) {
+        if (previousColor == 0xFFFFFFFF && baseFormat == GraphicsOGL.GL_RGBA) return sampledColor;
         return applyModulateTextureFunction(previousColor, sampledColor, baseFormat);
+    }
+    if (unit.textureEnvMode == GraphicsOGL.GL_COMBINE && unit.rgbScale == 1 && unit.alphaScale == 1
+            && addsConstantRgb(unit) && addsConstantAlpha(unit)) {
+        return addPackedColors(previousColor, unit.textureEnvColor);
     }
     float pr = packedComponent(previousColor, 0);
     float pg = packedComponent(previousColor, 1);
@@ -2259,6 +2678,9 @@ private int applyReplaceTextureFunction(float pr, float pg, float pb, float pa,
 }
 
 private int applyModulateTextureFunction(int primaryColor, int sampledColor, int baseFormat) {
+    if ((primaryColor & 0xFFFFFF) == 0xFFFFFF && baseFormat == GraphicsOGL.GL_RGBA) {
+        return (modulateColorChannel(primaryColor >>> 24, sampledColor >>> 24) << 24) | (sampledColor & 0xFFFFFF);
+    }
     int primaryAlpha = (primaryColor >>> 24) & 0xFF;
     int primaryRed = (primaryColor >>> 16) & 0xFF;
     int primaryGreen = (primaryColor >>> 8) & 0xFF;
@@ -2345,14 +2767,17 @@ private int applyCombineTextureEnvironment(OglTextureUnit unit, int primaryColor
     float g = combineRgbComponent(unit, 1, primaryColor, previousColor, sampledColor, baseFormat);
     float b = combineRgbComponent(unit, 2, primaryColor, previousColor, sampledColor, baseFormat);
     float alpha0 = textureAlphaArgument(unit, 0, primaryColor, previousColor, sampledColor, baseFormat);
-    float alpha1 = textureAlphaArgument(unit, 1, primaryColor, previousColor, sampledColor, baseFormat);
-    float alpha2 = textureAlphaArgument(unit, 2, primaryColor, previousColor, sampledColor, baseFormat);
+    float alpha1 = unit.combineAlpha == GraphicsOGL.GL_REPLACE ? 0f
+            : textureAlphaArgument(unit, 1, primaryColor, previousColor, sampledColor, baseFormat);
     float a = switch (unit.combineAlpha) {
         case GraphicsOGL.GL_REPLACE -> alpha0;
         case GraphicsOGL.GL_MODULATE -> alpha0 * alpha1;
         case GraphicsOGL.GL_ADD -> alpha0 + alpha1;
         case GraphicsOGL.GL_ADD_SIGNED -> alpha0 + alpha1 - 0.5f;
-        case GraphicsOGL.GL_INTERPOLATE -> (alpha0 * alpha2) + (alpha1 * (1f - alpha2));
+        case GraphicsOGL.GL_INTERPOLATE -> {
+            float alpha2 = textureAlphaArgument(unit, 2, primaryColor, previousColor, sampledColor, baseFormat);
+            yield (alpha0 * alpha2) + (alpha1 * (1f - alpha2));
+        }
         case GraphicsOGL.GL_SUBTRACT -> alpha0 - alpha1;
         default -> textureComponent(sampledColor, 3, baseFormat);
     };
@@ -2362,14 +2787,17 @@ private int applyCombineTextureEnvironment(OglTextureUnit unit, int primaryColor
 
 private float combineRgbComponent(OglTextureUnit unit, int channel, int primaryColor, int previousColor, int sampledColor, int baseFormat) {
     float arg0 = textureRgbArgument(unit, 0, channel, primaryColor, previousColor, sampledColor, baseFormat);
-    float arg1 = textureRgbArgument(unit, 1, channel, primaryColor, previousColor, sampledColor, baseFormat);
-    float arg2 = textureRgbArgument(unit, 2, channel, primaryColor, previousColor, sampledColor, baseFormat);
+    float arg1 = unit.combineRgb == GraphicsOGL.GL_REPLACE ? 0f
+            : textureRgbArgument(unit, 1, channel, primaryColor, previousColor, sampledColor, baseFormat);
     return switch (unit.combineRgb) {
         case GraphicsOGL.GL_REPLACE -> arg0;
         case GraphicsOGL.GL_MODULATE -> arg0 * arg1;
         case GraphicsOGL.GL_ADD -> arg0 + arg1;
         case GraphicsOGL.GL_ADD_SIGNED -> arg0 + arg1 - 0.5f;
-        case GraphicsOGL.GL_INTERPOLATE -> (arg0 * arg2) + (arg1 * (1f - arg2));
+        case GraphicsOGL.GL_INTERPOLATE -> {
+            float arg2 = textureRgbArgument(unit, 2, channel, primaryColor, previousColor, sampledColor, baseFormat);
+            yield (arg0 * arg2) + (arg1 * (1f - arg2));
+        }
         case GraphicsOGL.GL_SUBTRACT -> arg0 - arg1;
         default -> textureComponent(sampledColor, channel, baseFormat);
     };
@@ -2378,13 +2806,11 @@ private float combineRgbComponent(OglTextureUnit unit, int channel, int primaryC
 private float textureRgbArgument(OglTextureUnit unit, int index, int channel, int primaryColor, int previousColor, int sampledColor, int baseFormat) {
     int source = unit.srcRgb[index];
     int operand = unit.operandRgb[index];
-    float component = textureSourceComponent(unit, source, channel, primaryColor, previousColor, sampledColor, baseFormat);
-    float alpha = textureSourceComponent(unit, source, 3, primaryColor, previousColor, sampledColor, baseFormat);
     return switch (operand) {
-        case GraphicsOGL.GL_SRC_ALPHA -> alpha;
-        case GraphicsOGL.GL_ONE_MINUS_SRC_ALPHA -> 1f - alpha;
-        case GraphicsOGL.GL_ONE_MINUS_SRC_COLOR -> 1f - component;
-        default -> component;
+        case GraphicsOGL.GL_SRC_ALPHA -> textureSourceComponent(unit, source, 3, primaryColor, previousColor, sampledColor, baseFormat);
+        case GraphicsOGL.GL_ONE_MINUS_SRC_ALPHA -> 1f - textureSourceComponent(unit, source, 3, primaryColor, previousColor, sampledColor, baseFormat);
+        case GraphicsOGL.GL_ONE_MINUS_SRC_COLOR -> 1f - textureSourceComponent(unit, source, channel, primaryColor, previousColor, sampledColor, baseFormat);
+        default -> textureSourceComponent(unit, source, channel, primaryColor, previousColor, sampledColor, baseFormat);
     };
 }
 
@@ -2455,6 +2881,17 @@ private static int blend(int source, int destination, int srcFactor, int dstFact
     if (srcFactor == GraphicsOGL.GL_ONE && dstFactor == GraphicsOGL.GL_ONE_MINUS_SRC_ALPHA) {
         return blendOneOneMinusSourceAlpha(source, destination);
     }
+    if (srcFactor == GraphicsOGL.GL_ONE && dstFactor == GraphicsOGL.GL_ONE) {
+        return addPackedColors(source, destination);
+    }
+    if (srcFactor == GraphicsOGL.GL_ZERO
+            && (dstFactor == GraphicsOGL.GL_SRC_COLOR || dstFactor == GraphicsOGL.GL_ONE_MINUS_SRC_COLOR)) {
+        int multiplier = dstFactor == GraphicsOGL.GL_SRC_COLOR ? source : ~source;
+        return (modulateColorChannel(destination >>> 24, multiplier >>> 24) << 24)
+                | (modulateColorChannel((destination >>> 16) & 255, (multiplier >>> 16) & 255) << 16)
+                | (modulateColorChannel((destination >>> 8) & 255, (multiplier >>> 8) & 255) << 8)
+                | modulateColorChannel(destination & 255, multiplier & 255);
+    }
     float sourceR = ((source >>> 16) & 0xFF) / 255f;
     float sourceG = ((source >>> 8) & 0xFF) / 255f;
     float sourceB = (source & 0xFF) / 255f;
@@ -2483,6 +2920,13 @@ private static int blend(int source, int destination, int srcFactor, int dstFact
             | (clamp(Math.round(((sourceR * srcBlendR) + (destinationR * dstBlendR)) * 255f), 0, 255) << 16)
             | (clamp(Math.round(((sourceG * srcBlendG) + (destinationG * dstBlendG)) * 255f), 0, 255) << 8)
             | clamp(Math.round(((sourceB * srcBlendB) + (destinationB * dstBlendB)) * 255f), 0, 255);
+}
+
+private static int addPackedColors(int first, int second) {
+    return (Math.min(255, (first >>> 24) + (second >>> 24)) << 24)
+            | (Math.min(255, ((first >>> 16) & 255) + ((second >>> 16) & 255)) << 16)
+            | (Math.min(255, ((first >>> 8) & 255) + ((second >>> 8) & 255)) << 8)
+            | Math.min(255, (first & 255) + (second & 255));
 }
 
 private static float blendFactorComponent(int factor, int channel,
@@ -2527,11 +2971,9 @@ private static int blendSourceAlpha(int source, int destination) {
         return source;
     }
     int inverseAlpha = 255 - sourceAlpha;
-    int destinationAlpha = (destination >>> 24) & 0xFF;
-    return (blendChannel(sourceAlpha, sourceAlpha, destinationAlpha, inverseAlpha) << 24)
-            | (blendChannel((source >>> 16) & 0xFF, sourceAlpha, (destination >>> 16) & 0xFF, inverseAlpha) << 16)
-            | (blendChannel((source >>> 8) & 0xFF, sourceAlpha, (destination >>> 8) & 0xFF, inverseAlpha) << 8)
-            | blendChannel(source & 0xFF, sourceAlpha, destination & 0xFF, inverseAlpha);
+    int rb = blendPackedPair(source, destination, sourceAlpha, inverseAlpha);
+    int ag = blendPackedPair(source >>> 8, destination >>> 8, sourceAlpha, inverseAlpha);
+    return rb | (ag << 8);
 }
 
 private static int blendOneOneMinusSourceAlpha(int source, int destination) {
@@ -2547,8 +2989,10 @@ private static int blendOneOneMinusSourceAlpha(int source, int destination) {
             | clamp((source & 0xFF) + (((destination & 0xFF) * inverseAlpha) + 127) / 255, 0, 255);
 }
 
-private static int blendChannel(int sourceValue, int sourceFactor, int destinationValue, int destinationFactor) {
-    return clamp(((sourceValue * sourceFactor) + (destinationValue * destinationFactor) + 127) / 255, 0, 255);
+private static int blendPackedPair(int source, int destination, int alpha, int inverseAlpha) {
+    int value = (source & 0x00FF00FF) * alpha + (destination & 0x00FF00FF) * inverseAlpha + 0x00800080;
+    value += (value >>> 8) & 0x00FF00FF;
+    return (value >>> 8) & 0x00FF00FF;
 }
 
 private static boolean isValidBlendSrcFactor(int factor) {
@@ -2929,14 +3373,35 @@ static final class OglTexture {
         if (pixels.length == 0 || width <= 0 || height <= 0) {
             return 0xFFFFFFFF;
         }
+        if (wrapS == GraphicsOGL.GL_REPEAT && wrapT == GraphicsOGL.GL_REPEAT
+                && (width & (width - 1)) == 0 && (height & (height - 1)) == 0
+                && Math.abs(u) < 1024 && Math.abs(v) < 1024) {
+            return sampleRepeatPowerOfTwo(u, v);
+        }
         float sampledU = wrapCoordinate(u, wrapS);
         float sampledV = wrapCoordinate(v, wrapT);
         if (minFilter == GraphicsOGL.GL_LINEAR || magFilter == GraphicsOGL.GL_LINEAR) {
             return bilinearSample(sampledU, sampledV);
         }
-        int x = clamp(Math.round(sampledU * (width - 1)), 0, width - 1);
-        int y = clamp(Math.round(sampledV * (height - 1)), 0, height - 1);
+        int x = Math.min((int) (sampledU * width), width - 1);
+        int y = Math.min((int) (sampledV * height), height - 1);
         return pixels[(y * width) + x];
+    }
+
+    private int sampleRepeatPowerOfTwo(float u, float v) {
+        float x = u * width, y = v * height;
+        if (minFilter != GraphicsOGL.GL_LINEAR && magFilter != GraphicsOGL.GL_LINEAR) {
+            int ix = (int) x, iy = (int) y;
+            if (x < ix) ix--; if (y < iy) iy--;
+            return pixels[(iy & (height - 1)) * width + (ix & (width - 1))];
+        }
+        x -= 0.5f; y -= 0.5f;
+        int ix = (int) x, iy = (int) y;
+        if (x < ix) ix--; if (y < iy) iy--;
+        int x0 = ix & (width - 1), x1 = (ix + 1) & (width - 1);
+        int row0 = (iy & (height - 1)) * width, row1 = ((iy + 1) & (height - 1)) * width;
+        return bilinearColor(pixels[row0 + x0], pixels[row0 + x1], pixels[row1 + x0], pixels[row1 + x1],
+                (int) ((x - ix) * 256 + 0.5f), (int) ((y - iy) * 256 + 0.5f));
     }
 
     int baseFormat() {
@@ -2944,46 +3409,62 @@ static final class OglTexture {
     }
 
     private int bilinearSample(float u, float v) {
-        float x = u * (width - 1);
-        float y = v * (height - 1);
-        int x0 = clamp((int) x, 0, width - 1);
-        int y0 = clamp((int) y, 0, height - 1);
-        int x1 = x0 + 1 < width ? x0 + 1 : x0;
-        int y1 = y0 + 1 < height ? y0 + 1 : y0;
-        int tx = clamp(Math.round((x - x0) * 256f), 0, 256);
-        int ty = clamp(Math.round((y - y0) * 256f), 0, 256);
+        // GLES texel centers are (i + 0.5) / size. Using size - 1 here blends
+        // adjacent atlas regions even when the caller supplies a half-texel inset.
+        float x = u * width - 0.5f;
+        float y = v * height - 0.5f;
+        int floorX = x < 0 ? -1 : (int) x;
+        int floorY = y < 0 ? -1 : (int) y;
+        int x0 = addressTexel(floorX, width, wrapS);
+        int y0 = addressTexel(floorY, height, wrapT);
+        int x1 = addressTexel(floorX + 1, width, wrapS);
+        int y1 = addressTexel(floorY + 1, height, wrapT);
+        int tx = (int) ((x - floorX) * 256f + 0.5f);
+        int ty = (int) ((y - floorY) * 256f + 0.5f);
         int c00 = pixels[(y0 * width) + x0];
         int c10 = pixels[(y0 * width) + x1];
         int c01 = pixels[(y1 * width) + x0];
         int c11 = pixels[(y1 * width) + x1];
-        int alpha = bilinearChannel(c00, c10, c01, c11, 24, tx, ty);
-        int red = bilinearChannel(c00, c10, c01, c11, 16, tx, ty);
-        int green = bilinearChannel(c00, c10, c01, c11, 8, tx, ty);
-        int blue = bilinearChannel(c00, c10, c01, c11, 0, tx, ty);
-        return (alpha << 24) | (red << 16) | (green << 8) | blue;
+        return bilinearColor(c00, c10, c01, c11, tx, ty);
     }
 
-    private static int bilinearChannel(int c00, int c10, int c01, int c11, int shift, int tx, int ty) {
-        int invTx = 256 - tx;
-        int invTy = 256 - ty;
-        int w00 = invTx * invTy;
-        int w10 = tx * invTy;
-        int w01 = invTx * ty;
-        int w11 = tx * ty;
-        int channel00 = (c00 >>> shift) & 0xFF;
-        int channel10 = (c10 >>> shift) & 0xFF;
-        int channel01 = (c01 >>> shift) & 0xFF;
-        int channel11 = (c11 >>> shift) & 0xFF;
-        return clamp(((channel00 * w00) + (channel10 * w10) + (channel01 * w01) + (channel11 * w11) + 32768) >> 16,
-                0,
-                255);
+    private static int bilinearColor(int c00, int c10, int c01, int c11, int tx, int ty) {
+        if (c00 == c10 && c00 == c01 && c00 == c11) return c00;
+        int w00 = (256 - tx) * (256 - ty), w10 = tx * (256 - ty);
+        int w01 = (256 - tx) * ty, w11 = tx * ty;
+        long rb = spreadChannels(c00) * w00 + spreadChannels(c10) * w10
+                + spreadChannels(c01) * w01 + spreadChannels(c11) * w11 + 0x800000008000L;
+        if (((c00 & c10 & c01 & c11) >>> 24) == 255) {
+            int green = (((c00 >>> 8) & 255) * w00 + ((c10 >>> 8) & 255) * w10
+                    + ((c01 >>> 8) & 255) * w01 + ((c11 >>> 8) & 255) * w11 + 32768) >>> 16;
+            return 0xFF000000 | ((int) (rb >>> 16) & 255) | ((int) (rb >>> 32) & 0xFF0000) | (green << 8);
+        }
+        long ag = spreadChannels(c00 >>> 8) * w00 + spreadChannels(c10 >>> 8) * w10
+                + spreadChannels(c01 >>> 8) * w01 + spreadChannels(c11 >>> 8) * w11 + 0x800000008000L;
+        return ((int) (rb >>> 16) & 255) | ((int) (rb >>> 32) & 0xFF0000)
+                | ((int) (ag >>> 8) & 0xFF00) | ((int) (ag >>> 24) & 0xFF000000);
+    }
+
+    private static long spreadChannels(int color) {
+        return (color & 255L) | ((color & 0xFF0000L) << 16);
+    }
+
+    private static int addressTexel(int index, int size, int wrapMode) {
+
+        if (index < 0) return wrapMode == GraphicsOGL.GL_CLAMP_TO_EDGE ? 0 : size - 1;
+        if (index >= size) return wrapMode == GraphicsOGL.GL_CLAMP_TO_EDGE ? size - 1 : 0;
+        return index;
     }
 
     private static float wrapCoordinate(float value, int wrapMode) {
         if (wrapMode == GraphicsOGL.GL_CLAMP_TO_EDGE) {
             return Math.max(0f, Math.min(1f, value));
         }
-        float wrapped = value - (float) Math.floor(value);
+        if (value >= 0f && value < 1f) return value;
+        // Every finite float at this magnitude is already an integer. For the
+        // usual repeat range, truncation plus one correction avoids floor().
+        if (value >= 0x1.0p23f || value <= -0x1.0p23f) return 0f;
+        float wrapped = value - (int) value;
         return wrapped < 0f ? wrapped + 1f : wrapped;
     }
 

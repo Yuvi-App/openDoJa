@@ -17,11 +17,14 @@ import java.util.Map;
 final class OglHardwareBackend {
     private final OglRenderer owner;
     private final Map<Integer, HardwareTexture> textureCache = new HashMap<>();
+    private final OglHardwareState renderState = new OglHardwareState();
+    private final OglHardwareState[] textureStates = {new OglHardwareState(), new OglHardwareState()};
     private GLOffscreenAutoDrawable drawable;
+    private volatile boolean hardwareRequested;
     private boolean available;
     private boolean failureLogged;
-    private boolean surfaceDirty = true;
-    private boolean readbackPending;
+    private volatile boolean surfaceDirty = true;
+    private volatile boolean readbackPending;
     private int drawableWidth = -1;
     private int drawableHeight = -1;
     private int surfaceTextureId;
@@ -36,6 +39,10 @@ final class OglHardwareBackend {
     private float[] secondaryTexCoordScratch = new float[0];
     private byte[] colorScratch = new byte[0];
     private short[] indexScratch = new short[0];
+    private int[] indexSlots;
+    private int[] indexGenerations;
+    private int indexGeneration;
+    private int[] sourceIndexScratch = new int[0];
     private java.nio.ByteBuffer vertexBufferBytes;
     private java.nio.ByteBuffer normalBufferBytes;
     private java.nio.ByteBuffer texCoordBufferBytes;
@@ -45,7 +52,7 @@ final class OglHardwareBackend {
     private int resolveTextureId;
     private int resolveTextureWidth = -1;
     private int resolveTextureHeight = -1;
-    private int[] lastHardwareSnapshot;
+    private volatile int[] lastHardwareSnapshot;
     private int[] outsideLockOverlaySnapshot;
     private Rectangle outsideLockOverlayBounds;
 
@@ -146,13 +153,17 @@ final class OglHardwareBackend {
     }
 
     void onTextureDeleted(int textureId) {
-        HardwareTexture removed = textureCache.remove(textureId);
-        if (removed == null || removed.textureId() == 0) {
-            return;
-        }
-        withContext(gl -> {
-            gl.glDeleteTextures(1, new int[]{removed.textureId()}, 0);
-            return true;
+        if (!hardwareRequested) return;
+        OglRenderThread.invoke(() -> {
+            HardwareTexture removed = textureCache.remove(textureId);
+            if (removed != null && removed.textureId() != 0) {
+                withCurrentContext(gl -> {
+                    gl.glDeleteTextures(1, new int[]{removed.textureId()}, 0);
+                    invalidateAppliedState();
+                    return true;
+                });
+            }
+            return null;
         });
     }
 
@@ -181,6 +192,14 @@ final class OglHardwareBackend {
     }
 
     void close() {
+        if (!hardwareRequested) return;
+        OglRenderThread.invoke(() -> {
+            closeOnRenderThread();
+            return null;
+        });
+    }
+
+    private void closeOnRenderThread() {
         if (drawable == null) {
             resetState();
             return;
@@ -204,12 +223,14 @@ final class OglHardwareBackend {
             }
             return true;
         });
+        OglRenderThread.releaseCurrent();
         drawable.destroy();
         drawable = null;
         resetState();
     }
 
     private void resetState() {
+        invalidateAppliedState();
         textureCache.clear();
         surfaceTextureId = 0;
         surfaceTextureWidth = -1;
@@ -231,28 +252,34 @@ final class OglHardwareBackend {
     }
 
     private boolean withContext(HardwareGlCall call) {
+        hardwareRequested = true;
+        return OglRenderThread.invoke(() -> withCurrentContext(call));
+    }
+
+    private void invalidateAppliedState() {
+        renderState.invalidate();
+        for (OglHardwareState state : textureStates) state.invalidate();
+    }
+
+    private boolean withCurrentContext(HardwareGlCall call) {
         if (!ensureDrawable()) {
             return false;
         }
         GLContext context = drawable.getContext();
-        boolean current = false;
         try {
-            current = context.makeCurrent() != GLContext.CONTEXT_NOT_CURRENT;
-            if (!current) {
+            if (!OglRenderThread.makeCurrent(context)) {
                 return false;
             }
             return call.execute(drawable.getGL().getGL2());
         } catch (RuntimeException exception) {
+            OglRenderThread.releaseCurrent();
+            invalidateAppliedState();
             available = false;
             if (!failureLogged) {
                 failureLogged = true;
                 OpenDoJaLog.warn(OglRenderer.class, "OpenGLES hardware backend unavailable, falling back to software", exception);
             }
             return false;
-        } finally {
-            if (current) {
-                context.release();
-            }
         }
     }
 
@@ -263,10 +290,15 @@ final class OglHardwareBackend {
             return true;
         }
         if (drawable != null) {
+            OglRenderThread.releaseCurrent();
             drawable.destroy();
             drawable = null;
+            // Native texture names and applied-state snapshots belong to the
+            // old context. Virtual texture revisions alone cannot validate them.
+            resetState();
         }
         try {
+            OglRenderThread.releaseCurrent();
             GLProfile profile = GLProfile.getMaxFixedFunc(true);
             GLCapabilities capabilities = new GLCapabilities(profile);
             capabilities.setOnscreen(false);
@@ -280,6 +312,7 @@ final class OglHardwareBackend {
             drawableWidth = width;
             drawableHeight = height;
             available = true;
+            invalidateAppliedState();
             surfaceDirty = true;
             readbackPending = false;
             lastHardwareSnapshot = null;
@@ -304,7 +337,7 @@ final class OglHardwareBackend {
             return null;
         }
         boolean emulateMatrixPalette = ogl.usesMatrixPalette();
-        int vertexCount = indexSource == null ? primitiveCount : resolveVertexCount(primitiveCount, indexSource);
+        int vertexCount = indexSource == null ? primitiveCount : prepareIndices(primitiveCount, indexSource);
         if (vertexCount <= 0) {
             return null;
         }
@@ -312,19 +345,20 @@ final class OglHardwareBackend {
         float[] vertexValues = ensureFloatArray(vertexScratch, vertexFloatCount);
         vertexScratch = vertexValues;
         int normalFloatCount = vertexCount * 3;
-        float[] normalValues = (ogl.lightingEnabled() || ogl.normalArrayEnabled)
+        float[] normalValues = ogl.lightingEnabled()
                 ? ensureFloatArray(normalScratch, normalFloatCount) : null;
         if (normalValues != null) {
             normalScratch = normalValues;
         }
         int texCoordFloatCount = vertexCount * 2;
-        float[] texCoordValues = (ogl.textureUnits[0].texCoordArrayEnabled && ogl.textureUnits[0].texCoordPointer != null)
+        float[] texCoordValues = (ogl.textureUnits[0].enabled(ogl.textures)
+                && ogl.textureUnits[0].texCoordArrayEnabled && ogl.textureUnits[0].texCoordPointer != null)
                 ? ensureFloatArray(texCoordScratch, texCoordFloatCount) : null;
         if (texCoordValues != null) {
             texCoordScratch = texCoordValues;
         }
         OglRenderer.OglTextureUnit secondary = ogl.textureUnits[1];
-        float[] secondaryTexCoords = secondary.texCoordArrayEnabled && secondary.texCoordPointer != null
+        float[] secondaryTexCoords = secondary.enabled(ogl.textures) && secondary.texCoordArrayEnabled && secondary.texCoordPointer != null
                 ? ensureFloatArray(secondaryTexCoordScratch, texCoordFloatCount) : null;
         if (secondaryTexCoords != null) secondaryTexCoordScratch = secondaryTexCoords;
         int colorByteCount = vertexCount * 4;
@@ -338,7 +372,7 @@ final class OglHardwareBackend {
         OglRenderer.ClipVector normal = (emulateMatrixPalette && normalValues != null) ? new OglRenderer.ClipVector() : null;
         int sourceBase = indexSource == null ? first : 0;
         for (int i = 0; i < vertexCount; i++) {
-            int sourceVertexIndex = sourceBase + i;
+            int sourceVertexIndex = indexSource == null ? sourceBase + i : sourceIndexScratch[i];
             populateHardwareVertex(vertexValues, i, sourceVertexIndex, emulateMatrixPalette, clip, eye);
             if (ogl.lastError != GraphicsOGL.GL_NO_ERROR) {
                 return null;
@@ -370,9 +404,7 @@ final class OglHardwareBackend {
         if (indexSource != null) {
             indexValues = ensureShortArray(indexScratch, primitiveCount);
             indexScratch = indexValues;
-            for (int i = 0; i < primitiveCount; i++) {
-                indexValues[i] = (short) indexSource.indexAt(i);
-            }
+            // prepareIndices already remapped each index to its compact vertex slot.
         }
         return new PreparedArrayState(
                 toReusableFloatBuffer(vertexValues, vertexFloatCount, BufferType.VERTEX),
@@ -472,12 +504,34 @@ final class OglHardwareBackend {
                 : ogl.currentNormal[2];
     }
 
-    private int resolveVertexCount(int primitiveCount, OglRenderer.OglIndexSource indexSource) {
-        int maxIndex = -1;
-        for (int i = 0; i < primitiveCount; i++) {
-            maxIndex = Math.max(maxIndex, indexSource.indexAt(i));
+    private int prepareIndices(int primitiveCount, OglRenderer.OglIndexSource indexSource) {
+        if (indexSlots == null) {
+            indexSlots = new int[65536];
+            indexGenerations = new int[65536];
         }
-        return maxIndex + 1;
+        indexScratch = ensureShortArray(indexScratch, primitiveCount);
+        if (sourceIndexScratch.length < Math.min(65536, primitiveCount)) {
+            sourceIndexScratch = new int[Math.min(65536, primitiveCount)];
+        }
+        if (++indexGeneration == 0) {
+            Arrays.fill(indexGenerations, 0);
+            indexGeneration = 1;
+        }
+        int vertexCount = 0;
+        for (int i = 0; i < primitiveCount; i++) {
+            int source = indexSource.indexAt(i);
+            if (source < 0 || source >= 65536) {
+                owner.oglState().lastError = GraphicsOGL.GL_INVALID_VALUE;
+                return 0;
+            }
+            if (indexGenerations[source] != indexGeneration) {
+                indexGenerations[source] = indexGeneration;
+                indexSlots[source] = vertexCount;
+                sourceIndexScratch[vertexCount++] = source;
+            }
+            indexScratch[i] = (short) indexSlots[source];
+        }
+        return vertexCount;
     }
 
     private int toHardwarePrimitiveMode(int mode) {
@@ -506,6 +560,7 @@ final class OglHardwareBackend {
     }
 
     private void syncSoftwareSurface(GL2 gl) {
+        invalidateAppliedState();
         resetOverlayTextureUnits(gl);
         DesktopSurface surface = owner.host().surface();
         int width = surface.width();
@@ -604,6 +659,12 @@ final class OglHardwareBackend {
         float[] projectionMatrix = hardwareProjectionMatrix(
                 emulateMatrixPalette ? ogl.projectionMatrix : currentHardwareProjectionMatrix());
 
+        gl.glColor4f(((ogl.color >>> 16) & 255) / 255f, ((ogl.color >>> 8) & 255) / 255f,
+                (ogl.color & 255) / 255f, (ogl.color >>> 24) / 255f);
+        gl.glNormal3f(ogl.currentNormal[0], ogl.currentNormal[1], ogl.currentNormal[2]);
+        boolean unchanged = renderState.renderMatches(ogl, modelViewMatrix, projectionMatrix);
+        if (unchanged && !(ogl.lightingEnabled() && ogl.colorMaterialEnabled)) return;
+
         gl.glMatrixMode(GraphicsOGL.GL_PROJECTION);
         gl.glLoadMatrixf(projectionMatrix, 0);
         gl.glMatrixMode(GraphicsOGL.GL_MODELVIEW);
@@ -646,40 +707,39 @@ final class OglHardwareBackend {
             gl.glDisable(GraphicsOGL.GL_RESCALE_NORMAL);
         }
         gl.glShadeModel(ogl.shadeModel);
-        float[] currentColor = owner.unpackColor(ogl.color);
-        gl.glColor4f(currentColor[0], currentColor[1], currentColor[2], currentColor[3]);
-        gl.glNormal3f(ogl.currentNormal[0], ogl.currentNormal[1], ogl.currentNormal[2]);
         if (ogl.colorMaterialEnabled) {
             gl.glEnable(GraphicsOGL.GL_COLOR_MATERIAL);
             gl.glColorMaterial(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_AMBIENT_AND_DIFFUSE);
         } else {
             gl.glDisable(GraphicsOGL.GL_COLOR_MATERIAL);
         }
-        gl.glMaterialfv(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_AMBIENT, ogl.materialAmbient, 0);
-        gl.glMaterialfv(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_DIFFUSE, ogl.materialDiffuse, 0);
-        gl.glMaterialfv(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_SPECULAR, ogl.materialSpecular, 0);
-        gl.glMaterialfv(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_EMISSION, ogl.materialEmission, 0);
-        gl.glMaterialf(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_SHININESS, ogl.materialShininess);
-        gl.glLightModelfv(GraphicsOGL.GL_LIGHT_MODEL_AMBIENT, ogl.lightModelAmbient, 0);
-        gl.glLightModeli(GraphicsOGL.GL_LIGHT_MODEL_TWO_SIDE, ogl.lightModelTwoSide ? GL.GL_TRUE : GL.GL_FALSE);
-        for (int i = 0; i < ogl.lights.length; i++) {
-            int lightEnum = GraphicsOGL.GL_LIGHT0 + i;
-            OglRenderer.OglLight light = ogl.lights[i];
-            if (ogl.lightEnabled[i]) {
-                gl.glEnable(lightEnum);
-            } else {
-                gl.glDisable(lightEnum);
+        if (ogl.lightingEnabled()) {
+            gl.glMaterialfv(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_AMBIENT, ogl.materialAmbient, 0);
+            gl.glMaterialfv(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_DIFFUSE, ogl.materialDiffuse, 0);
+            gl.glMaterialfv(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_SPECULAR, ogl.materialSpecular, 0);
+            gl.glMaterialfv(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_EMISSION, ogl.materialEmission, 0);
+            gl.glMaterialf(GraphicsOGL.GL_FRONT_AND_BACK, GraphicsOGL.GL_SHININESS, ogl.materialShininess);
+            gl.glLightModelfv(GraphicsOGL.GL_LIGHT_MODEL_AMBIENT, ogl.lightModelAmbient, 0);
+            gl.glLightModeli(GraphicsOGL.GL_LIGHT_MODEL_TWO_SIDE, ogl.lightModelTwoSide ? GL.GL_TRUE : GL.GL_FALSE);
+            for (int i = 0; i < ogl.lights.length; i++) {
+                int lightEnum = GraphicsOGL.GL_LIGHT0 + i;
+                OglRenderer.OglLight light = ogl.lights[i];
+                if (ogl.lightEnabled[i]) {
+                    gl.glEnable(lightEnum);
+                } else {
+                    gl.glDisable(lightEnum);
+                }
+                gl.glLightfv(lightEnum, GraphicsOGL.GL_AMBIENT, light.ambient, 0);
+                gl.glLightfv(lightEnum, GraphicsOGL.GL_DIFFUSE, light.diffuse, 0);
+                gl.glLightfv(lightEnum, GraphicsOGL.GL_SPECULAR, light.specular, 0);
+                gl.glLightfv(lightEnum, GraphicsOGL.GL_POSITION, light.position, 0);
+                gl.glLightfv(lightEnum, GraphicsOGL.GL_SPOT_DIRECTION, light.spotDirection, 0);
+                gl.glLightf(lightEnum, GraphicsOGL.GL_SPOT_EXPONENT, light.spotExponent);
+                gl.glLightf(lightEnum, GraphicsOGL.GL_SPOT_CUTOFF, light.spotCutoff);
+                gl.glLightf(lightEnum, GraphicsOGL.GL_CONSTANT_ATTENUATION, light.constantAttenuation);
+                gl.glLightf(lightEnum, GraphicsOGL.GL_LINEAR_ATTENUATION, light.linearAttenuation);
+                gl.glLightf(lightEnum, GraphicsOGL.GL_QUADRATIC_ATTENUATION, light.quadraticAttenuation);
             }
-            gl.glLightfv(lightEnum, GraphicsOGL.GL_AMBIENT, light.ambient, 0);
-            gl.glLightfv(lightEnum, GraphicsOGL.GL_DIFFUSE, light.diffuse, 0);
-            gl.glLightfv(lightEnum, GraphicsOGL.GL_SPECULAR, light.specular, 0);
-            gl.glLightfv(lightEnum, GraphicsOGL.GL_POSITION, light.position, 0);
-            gl.glLightfv(lightEnum, GraphicsOGL.GL_SPOT_DIRECTION, light.spotDirection, 0);
-            gl.glLightf(lightEnum, GraphicsOGL.GL_SPOT_EXPONENT, light.spotExponent);
-            gl.glLightf(lightEnum, GraphicsOGL.GL_SPOT_CUTOFF, light.spotCutoff);
-            gl.glLightf(lightEnum, GraphicsOGL.GL_CONSTANT_ATTENUATION, light.constantAttenuation);
-            gl.glLightf(lightEnum, GraphicsOGL.GL_LINEAR_ATTENUATION, light.linearAttenuation);
-            gl.glLightf(lightEnum, GraphicsOGL.GL_QUADRATIC_ATTENUATION, light.quadraticAttenuation);
         }
         if (ogl.lightingEnabled()) {
             gl.glEnable(GraphicsOGL.GL_LIGHTING);
@@ -720,11 +780,14 @@ final class OglHardwareBackend {
     }
 
     private void applyTextureUnit(GL2 gl, OglRenderer.OglTextureUnit unit, OglRenderer.OglState ogl) {
-        if (!unit.enabled(ogl.textures)) {
+        OglRenderer.OglTexture texture = unit.boundTexture(ogl.textures);
+        boolean enabled = unit.enabled(ogl.textures);
+        int unitIndex = unit == ogl.textureUnits[0] ? 0 : 1;
+        if (textureStates[unitIndex].textureMatches(unit, texture, enabled)) return;
+        if (!enabled) {
             gl.glDisable(GraphicsOGL.GL_TEXTURE_2D);
             return;
         }
-        OglRenderer.OglTexture texture = unit.boundTexture(ogl.textures);
         if (texture == null) {
             gl.glDisable(GraphicsOGL.GL_TEXTURE_2D);
             return;
@@ -850,6 +913,7 @@ final class OglHardwareBackend {
     }
 
     private void resolveSupersampledReadback(GL2 gl, int width, int height, int scale) {
+        invalidateAppliedState();
         resetOverlayTextureUnits(gl);
         int renderWidth = width * scale;
         int renderHeight = height * scale;

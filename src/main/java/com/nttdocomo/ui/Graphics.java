@@ -1215,6 +1215,7 @@ public class Graphics implements com.nttdocomo.ui.graphics3d.Graphics3D, com.ntt
      * Gets pixel.
      */
     public int getPixel(int x, int y) {
+        oglRenderer.flushHardwarePresentation();
         int readX = originX + x;
         int readY = originY + y;
         if (!isInSurface(readX, readY)) {
@@ -1227,6 +1228,7 @@ public class Graphics implements com.nttdocomo.ui.graphics3d.Graphics3D, com.ntt
      * Gets r G B Pixel.
      */
     public int getRGBPixel(int x, int y) {
+        oglRenderer.flushHardwarePresentation();
         int readX = originX + x;
         int readY = originY + y;
         if (!isInSurface(readX, readY)) {
@@ -1247,6 +1249,7 @@ public class Graphics implements com.nttdocomo.ui.graphics3d.Graphics3D, com.ntt
      */
     public int[] getRGBPixels(int x, int y, int width, int height, int[] pixels, int offset) {
         int length = checkedReadRgbPixelLength(pixels, offset, width, height);
+        oglRenderer.flushHardwarePresentation();
         int[] target = pixels == null ? new int[offset + length] : pixels;
         int baseX = originX + x;
         int baseY = originY + y;

@@ -6,13 +6,26 @@ import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 import java.util.Arrays;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.atomic.AtomicInteger;
 
 final class OglSoftwareRenderer {
+    private static final int RASTER_THREADS = Math.min(16, Runtime.getRuntime().availableProcessors());
+    private static final ForkJoinPool RASTER_POOL = new ForkJoinPool(Math.max(1, RASTER_THREADS - 1), pool -> {
+        var worker = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
+        worker.setContextClassLoader(OglSoftwareRenderer.class.getClassLoader());
+        return worker;
+    }, null, false);
     private final OglRenderer owner;
     private final DrawScratch drawScratch = new DrawScratch();
+    private OglRenderer.RasterVertex[] batchVertices = new OglRenderer.RasterVertex[0];
+    private TriangleScratch[] rasterScratch;
+    private final OglRenderer.TriangleBatch triangles;
 
     OglSoftwareRenderer(OglRenderer owner) {
         this.owner = owner;
+        this.triangles = new OglRenderer.TriangleBatch(owner);
     }
 
     void draw(int mode, int first, int count, OglRenderer.OglIndexSource indexSource) {
@@ -22,6 +35,7 @@ final class OglSoftwareRenderer {
             primitiveCount = Math.min(Math.max(0, count), indexSource.elementCount());
         }
         drawScratch.beginDraw(indexSource != null, primitiveCount);
+        owner.prepareSoftwareDraw();
         Rectangle clip = owner.drawingClip();
         BufferedImage target = owner.host().surface().image();
         int[] pixels = ((DataBufferInt) target.getRaster().getDataBuffer()).getData();
@@ -36,6 +50,12 @@ final class OglSoftwareRenderer {
         OglRenderer.RasterVertex project2 = drawScratch.project2;
         OglRenderer.ClipVector clip0 = drawScratch.clip0;
         OglRenderer.ClipVector clip1 = drawScratch.clip1;
+        if ((mode == GraphicsOGL.GL_TRIANGLES || mode == GraphicsOGL.GL_TRIANGLE_STRIP)
+                && (long) target.getWidth() * target.getHeight() >= 65536 && primitiveCount >= 3) {
+            int consumed = mode == GraphicsOGL.GL_TRIANGLES ? primitiveCount - primitiveCount % 3 : primitiveCount;
+            drawBatch(mode, first, consumed, indexSource, pixels, depthBuffer, clip, target.getWidth(), target.getHeight());
+            return;
+        }
         switch (mode) {
             case GraphicsOGL.GL_TRIANGLES -> {
                 for (int i = 0; i + 2 < primitiveCount; i += 3) {
@@ -88,6 +108,95 @@ final class OglSoftwareRenderer {
                             scratch0, scratch1, scratch2, clip0, clip1);
             default -> ogl.lastError = GraphicsOGL.GL_INVALID_ENUM;
         }
+    }
+
+    private void drawBatch(int mode, int first, int count, OglRenderer.OglIndexSource indices,
+                           int[] pixels, float[] depth, Rectangle clip, int width, int height) {
+        if (rasterScratch == null) {
+            rasterScratch = new TriangleScratch[RASTER_THREADS];
+            for (int i = 0; i < rasterScratch.length; i++) rasterScratch[i] = new TriangleScratch();
+        }
+        if (batchVertices.length < count) batchVertices = createRasterVertexArray(count);
+        float minX = width, minY = height, maxX = 0, maxY = 0;
+        for (int i = 0; i < count; i++) {
+            OglRenderer.RasterVertex vertex = batchVertices[i];
+            if (!populateRasterVertex(vertex, drawScratch.clip0, resolveVertexIndex(first, indices, i))) return;
+            if (vertex.clipW <= 0 || vertex.clipZ < -vertex.clipW) {
+                minX = minY = Float.NEGATIVE_INFINITY; maxX = maxY = Float.POSITIVE_INFINITY;
+            } else {
+                minX = Math.min(minX, vertex.x); maxX = Math.max(maxX, vertex.x);
+                minY = Math.min(minY, vertex.y); maxY = Math.max(maxY, vertex.y);
+            }
+        }
+        Rectangle bounds = new Rectangle(0, 0, width, height);
+        if (clip != null) bounds = bounds.intersection(clip);
+        int top = Math.max(bounds.y, (int) Math.floor(minY));
+        int bottom = Math.min(bounds.y + bounds.height, (int) Math.ceil(maxY));
+        int left = Math.max(bounds.x, (int) Math.floor(minX));
+        int right = Math.min(bounds.x + bounds.width, (int) Math.ceil(maxX));
+        if (top >= bottom || left >= right) return;
+        triangles.count = 0;
+        int increment = mode == GraphicsOGL.GL_TRIANGLES ? 3 : 1;
+        for (int i = 0; i + 2 < count; i += increment) {
+            OglRenderer.RasterVertex v0 = batchVertices[i], v1 = batchVertices[i + 1], v2 = batchVertices[i + 2];
+            if (increment == 1 && (i & 1) != 0) {
+                OglRenderer.RasterVertex swap = v0; v0 = v1; v1 = swap;
+            }
+            owner.prepareRasterTriangle(v0, v1, v2, triangles, clip, width, height,
+                    drawScratch.clipInput, drawScratch.clipScratch, drawScratch.project0, drawScratch.project1, drawScratch.project2);
+        }
+        if (RASTER_THREADS == 1 || (long) (right - left) * (bottom - top) < 16384) {
+            rasterBatch(mode, count, pixels, depth, clip, width, height, rasterScratch[0]);
+            return;
+        }
+        int workers = Math.min(RASTER_THREADS, Math.max(2, (int) ((long) (right - left) * (bottom - top) / 8192)));
+        ForkJoinTask<?>[] tasks = new ForkJoinTask<?>[workers - 1];
+        int sliceCount = Math.min(workers * 4, Math.max(workers, (bottom - top) / 8));
+        AtomicInteger nextSlice = new AtomicInteger();
+        Rectangle region = new Rectangle(left, top, right - left, bottom - top);
+        for (int i = 0; i < tasks.length; i++) {
+            TriangleScratch scratch = rasterScratch[i];
+            tasks[i] = RASTER_POOL.submit(() -> rasterSlices(mode, count, pixels, depth, region, width, height,
+                    scratch, nextSlice, sliceCount));
+        }
+        Throwable failure = null;
+        try {
+            rasterSlices(mode, count, pixels, depth, region, width, height,
+                    rasterScratch[workers - 1], nextSlice, sliceCount);
+        } catch (RuntimeException | Error problem) {
+            failure = problem;
+        } finally {
+            for (ForkJoinTask<?> task : tasks) {
+                try { task.join(); }
+                catch (RuntimeException | Error problem) { if (failure == null) failure = problem; }
+            }
+        }
+        if (failure instanceof RuntimeException runtime) throw runtime;
+        if (failure instanceof Error error) throw error;
+    }
+
+    private void rasterSlices(int mode, int count, int[] pixels, float[] depth, Rectangle region,
+                              int width, int height, TriangleScratch scratch, AtomicInteger next, int slices) {
+        for (int slice; (slice = next.getAndIncrement()) < slices;) {
+            int top = region.y + region.height * slice / slices;
+            int bottom = region.y + region.height * (slice + 1) / slices;
+            scratch.slice.setBounds(region.x, top, region.width, bottom - top);
+            rasterBatch(mode, count, pixels, depth, scratch.slice, width, height, scratch);
+        }
+    }
+
+    private void rasterBatch(int mode, int count, int[] pixels, float[] depth, Rectangle clip,
+                             int width, int height, TriangleScratch scratch) {
+        if (mode == GraphicsOGL.GL_TRIANGLE_STRIP && count == 4
+                && owner.drawSoftwareSprite(batchVertices, pixels, depth, clip, width, height, scratch.sprite)) return;
+        for (int i = 0; i < triangles.count; i++) {
+            owner.rasterizePreparedTriangle(triangles.triangles[i], pixels, depth, clip, width);
+        }
+    }
+
+    private static final class TriangleScratch {
+        final Rectangle slice = new Rectangle();
+        final OglRenderer.SpriteScratch sprite = new OglRenderer.SpriteScratch();
     }
 
     int resolveVertexIndex(int first, OglRenderer.OglIndexSource elementIndices, int primitiveIndex) {
@@ -165,8 +274,8 @@ final class OglSoftwareRenderer {
                 primaryColor,
                 backColor
         );
-        populateTextureCoordinate(targetVertex, vertexIndex, 0);
-        populateTextureCoordinate(targetVertex, vertexIndex, 1);
+        if (owner.usesSoftwareTextureCoordinate(0)) populateTextureCoordinate(targetVertex, vertexIndex, 0);
+        if (owner.usesSoftwareTextureCoordinate(1)) populateTextureCoordinate(targetVertex, vertexIndex, 1);
         if (ogl.lastError != GraphicsOGL.GL_NO_ERROR) return false;
         drawScratch.cacheVertex(vertexIndex, targetVertex);
         return true;
