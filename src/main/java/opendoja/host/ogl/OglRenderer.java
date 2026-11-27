@@ -1088,6 +1088,11 @@ public final void glGetIntegerv(int pname, int[] params) {
         case GraphicsOGL.GL_ACTIVE_TEXTURE -> params[0] = GraphicsOGL.GL_TEXTURE0 + ogl.activeTextureIndex;
         case GraphicsOGL.GL_CLIENT_ACTIVE_TEXTURE -> params[0] = ogl.clientActiveTexture;
         case GraphicsOGL.GL_TEXTURE_BINDING_2D -> params[0] = ogl.activeTextureUnit().boundTextureId;
+        case GraphicsOGL.GL_VIEWPORT -> {
+            if (params.length < 4) throw new IllegalArgumentException("params");
+            params[0] = ogl.viewportX; params[1] = ogl.viewportY;
+            params[2] = ogl.viewportWidth; params[3] = ogl.viewportHeight;
+        }
         case GraphicsOGL.GL_SCISSOR_BOX -> {
             if (params.length < 4) throw new IllegalArgumentException("params");
             params[0] = ogl.scissorX; params[1] = ogl.scissorY;
