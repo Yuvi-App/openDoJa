@@ -1,6 +1,7 @@
 package javax.microedition.io;
 
 import opendoja.host.DesktopHttpConnection;
+import opendoja.host.DesktopSocketConnection;
 import opendoja.host.DoJaRuntime;
 
 import java.io.*;
@@ -24,6 +25,9 @@ public class Connector {
         String lower = name.toLowerCase(Locale.ROOT);
         if (lower.startsWith("http://") || lower.startsWith("https://")) {
             return new DesktopHttpConnection(new URL(name), mode, timeouts);
+        }
+        if (lower.startsWith("socket://")) {
+            return new DesktopSocketConnection(name, mode, timeouts);
         }
         if (lower.startsWith("resource:///")) {
             return new SimpleStreamConnection(
@@ -109,7 +113,26 @@ public class Connector {
             return asDataOutputStream(runtime.openScratchpadOutput(location.index(), location.position(), location.length()));
         }
         if (lower.startsWith("http://") || lower.startsWith("https://")) {
-            return asDataOutputStream(((DesktopHttpConnection) open(name, READ_WRITE, false)).openOutputStream());
+            DesktopHttpConnection connection = (DesktopHttpConnection) open(name, READ_WRITE, false);
+            try {
+                return asDataOutputStream(new FilterOutputStream(connection.openOutputStream()) {
+                    private boolean streamClosed;
+                    @Override public void close() throws IOException {
+                        if (streamClosed) return;
+                        streamClosed = true;
+                        try {
+                            out.close();
+                            // This convenience API returns no connection to the caller.
+                            // Closing its stream must submit the buffered request.
+                            connection.connect();
+                            connection.getResponseCode();
+                        } finally { connection.close(); }
+                    }
+                });
+            } catch (IOException failure) {
+                try { connection.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                throw failure;
+            }
         }
         throw new ConnectionNotFoundException("Unsupported output connector URI: " + name);
     }

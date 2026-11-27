@@ -148,6 +148,7 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
     private int lastMldSyncTimeMillis = Integer.MIN_VALUE;
     private volatile boolean playing;
     private long activePlaybackToken = Long.MIN_VALUE;
+    private MediaManager.BasicMediaSound activeSound;
     // Async callbacks from superseded play/stop cycles must not leak into the
     // current presenter state.
     private long callbackGeneration;
@@ -269,7 +270,7 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
             MediaManager.PreparedSound prepared = sound.prepared();
             int loopCount = configuredLoopCount();
             lastMldSyncTimeMillis = Integer.MIN_VALUE;
-            setActivePlaybackToken(playbackToken);
+            setActivePlaybackToken(playbackToken, sound);
             if (time >= singlePlaybackDurationMillis(prepared)) {
                 playing = false;
                 activeSoundKind = MediaManager.PreparedSound.Kind.UNKNOWN;
@@ -463,6 +464,15 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
         notifyListenerAsync(AUDIO_STOPPED, 0);
     }
 
+    synchronized void soundReleased(MediaManager.BasicMediaSound sound) {
+        if (activeSound != sound) return;
+        nextCallbackGeneration();
+        // Release already changed the sound's state, so bypass stop()'s
+        // used-resource precondition while retaining normal stop callbacks.
+        stopPlayback();
+        notifyListenerAsync(AUDIO_STOPPED, 0);
+    }
+
     private void stopPlayback() {
         playing = false;
         activeSoundKind = MediaManager.PreparedSound.Kind.UNKNOWN;
@@ -604,9 +614,11 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
         }
     }
 
-    private void setActivePlaybackToken(long playbackToken) {
+    private void setActivePlaybackToken(long playbackToken, MediaManager.BasicMediaSound sound) {
         synchronized (this) {
             activePlaybackToken = playbackToken;
+            activeSound = sound;
+            sound.attachPresenter(this);
         }
     }
 
@@ -614,6 +626,7 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
         synchronized (this) {
             long playbackToken = activePlaybackToken;
             activePlaybackToken = Long.MIN_VALUE;
+            detachActiveSound();
             return playbackToken;
         }
     }
@@ -622,7 +635,15 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
         synchronized (this) {
             if (activePlaybackToken == playbackToken) {
                 activePlaybackToken = Long.MIN_VALUE;
+                detachActiveSound();
             }
+        }
+    }
+
+    private void detachActiveSound() {
+        if (activeSound != null) {
+            activeSound.detachPresenter(this);
+            activeSound = null;
         }
     }
 

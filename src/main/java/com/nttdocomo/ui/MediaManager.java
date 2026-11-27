@@ -24,6 +24,7 @@ import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Defines the factory and batch-use operations for DoJa media resources.
@@ -666,6 +667,7 @@ public final class MediaManager {
         private final byte[] data;
         private final String sourceName;
         private volatile PreparedSound prepared;
+        private final Set<AudioPresenter> activePresenters = ConcurrentHashMap.newKeySet();
 
         BasicMediaSound(byte[] data, String sourceName) {
             this.data = data == null ? new byte[0] : data.clone();
@@ -681,6 +683,29 @@ public final class MediaManager {
                 ConnectionException failure = new ConnectionException(ConnectionException.NO_RESOURCE, e.getMessage());
                 failure.initCause(e);
                 throw failure;
+            }
+        }
+
+        @Override
+        public void unuse() {
+            super.unuse();
+            stopPresenters();
+        }
+
+        @Override
+        public void dispose() {
+            super.dispose();
+            stopPresenters();
+        }
+
+        void attachPresenter(AudioPresenter presenter) { activePresenters.add(presenter); }
+        void detachPresenter(AudioPresenter presenter) { activePresenters.remove(presenter); }
+
+        private void stopPresenters() {
+            // A game may abandon its presenter after releasing the sound. Stop
+            // every playback of this resource, without touching other sounds.
+            for (AudioPresenter presenter : activePresenters.toArray(AudioPresenter[]::new)) {
+                presenter.soundReleased(this);
             }
         }
 
