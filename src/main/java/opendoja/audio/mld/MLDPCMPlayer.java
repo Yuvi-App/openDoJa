@@ -130,6 +130,7 @@ public final class MLDPCMPlayer implements AutoCloseable {
     }
 
     private static final class SharedEngine {
+        private static final long LINE_RETRY_INTERVAL_NANOS = 1_000_000_000L;
         private final Object engineLock = new Object();
         private final List<PlaybackHandle> handles = new ArrayList<>();
         private final float[] mixBuffer = new float[BUFFER_FRAMES * 2];
@@ -139,7 +140,9 @@ public final class MLDPCMPlayer implements AutoCloseable {
         private Thread worker;
         private SourceDataLine line;
         private long writtenFrames;
+        private long lineFrameBase;
         private boolean silentClock;
+        private long lineRetryAtNanos;
 
         PlaybackHandle open(Listener listener) {
             PlaybackHandle handle = new PlaybackHandle(this, listener);
@@ -206,15 +209,28 @@ public final class MLDPCMPlayer implements AutoCloseable {
 
                 if (mixedFrames > 0) {
                     try {
-                        if (silentClock) {
+                        SourceDataLine outputLine;
+                        synchronized (engineLock) {
+                            if (!silentClock || System.nanoTime() - lineRetryAtNanos >= 0L) {
+                                ensureLine();
+                            }
+                            outputLine = line;
+                        }
+                        if (outputLine == null) {
                             paceSilently(mixedFrames);
                         } else {
-                            ensureLine();
                             int length = encodePcm(mixedFrames);
-                            line.write(pcmBuffer, 0, length);
+                            int offset = 0;
+                            while (offset < length) {
+                                int written = outputLine.write(pcmBuffer, offset, length - offset);
+                                if (written <= 0) {
+                                    throw new javax.sound.sampled.LineUnavailableException("Audio output line stopped accepting PCM");
+                                }
+                                offset += written;
+                            }
                         }
                         writtenFrames += mixedFrames;
-                    } catch (IllegalArgumentException |
+                    } catch (IllegalArgumentException | IllegalStateException |
                              javax.sound.sampled.LineUnavailableException exception) {
                         synchronized (engineLock) {
                             closeLineLocked();
@@ -222,6 +238,7 @@ public final class MLDPCMPlayer implements AutoCloseable {
                             // Keep advancing the shared clock so timed MLD events
                             // still fire instead of aborting playback outright.
                             silentClock = true;
+                            lineRetryAtNanos = System.nanoTime() + LINE_RETRY_INTERVAL_NANOS;
                         }
                         paceSilently(mixedFrames);
                         writtenFrames += mixedFrames;
@@ -240,8 +257,13 @@ public final class MLDPCMPlayer implements AutoCloseable {
 
                 long playedFrames;
                 synchronized (engineLock) {
+                    if (line != null && !line.isOpen()) {
+                        closeLineLocked();
+                        silentClock = true;
+                        lineRetryAtNanos = System.nanoTime();
+                    }
                     playedFrames = (line == null ? writtenFrames :
-                            line.getLongFramePosition());
+                            lineFrameBase + line.getLongFramePosition());
                 }
                 // Complete MLD playback only after the shared line has
                 // consumed the final queued frames for that session.
@@ -289,12 +311,24 @@ public final class MLDPCMPlayer implements AutoCloseable {
 
         private void ensureLine() throws Exception {
             synchronized (engineLock) {
-                if (line != null) {
+                if (line != null && line.isOpen()) {
                     return;
                 }
-                line = AudioSystem.getSourceDataLine(OUTPUT_FORMAT);
-                line.open(OUTPUT_FORMAT, LINE_BUFFER_FRAMES * OUTPUT_FORMAT.getFrameSize());
-                line.start();
+                closeLineLocked();
+                SourceDataLine opened = AudioSystem.getSourceDataLine(OUTPUT_FORMAT);
+                try {
+                    opened.open(OUTPUT_FORMAT, LINE_BUFFER_FRAMES * OUTPUT_FORMAT.getFrameSize());
+                    opened.start();
+                } catch (Exception failure) {
+                    opened.close();
+                    throw failure;
+                }
+                // Device frame positions restart at zero on reopen. Keep the mixer/completion
+                // timeline monotonic across silent fallback and output-device replacement.
+                lineFrameBase = writtenFrames;
+                line = opened;
+                silentClock = false;
+                lineRetryAtNanos = 0L;
             }
         }
 
@@ -334,15 +368,13 @@ public final class MLDPCMPlayer implements AutoCloseable {
         }
 
         private void closeLineLocked() {
-            if (line == null) {
-                writtenFrames = 0L;
-                return;
-            }
-            line.stop();
-            line.flush();
-            line.close();
+            SourceDataLine closing = line;
             line = null;
-            writtenFrames = 0L;
+            if (closing == null) return;
+            // A disconnected device can reject stop/flush too; still release its line.
+            try { closing.stop(); } catch (RuntimeException ignored) { }
+            try { closing.flush(); } catch (RuntimeException ignored) { }
+            try { closing.close(); } catch (RuntimeException ignored) { }
         }
     }
 
