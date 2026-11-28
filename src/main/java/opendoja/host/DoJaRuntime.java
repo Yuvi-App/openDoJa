@@ -97,6 +97,8 @@ public final class DoJaRuntime {
     private volatile BufferedImage presentedFrame;
     private volatile long keypadStateBits;
     private final Map<Integer, Integer> heldHostKeys = new HashMap<>();
+    // Retain consumed presses through native cleanup so repeats/releases cannot answer the game's skip dialog.
+    private final Set<Integer> videoConsumedKeys = ConcurrentHashMap.newKeySet();
     private volatile long selectLatchedUntilNanos;
     private volatile Thread renderThread;
     private final Set<Integer> enabledKeypadGroups = ConcurrentHashMap.newKeySet();
@@ -819,7 +821,7 @@ public final class DoJaRuntime {
 
     /** Desktop directions are screen-relative; the shared DoJa dispatcher still receives handset keys. */
     public void dispatchHostKey(int hostKey, int eventType) {
-        if (isVideoPlaying()) return;
+        if (handleVideoKey(hostKey, eventType, false)) return;
         synchronized (heldHostKeys) {
             int handsetKey;
             if (eventType == Display.KEY_PRESSED_EVENT) {
@@ -865,7 +867,7 @@ public final class DoJaRuntime {
     }
 
     public void dispatchSyntheticKey(int dojaKey, int eventType) {
-        if (isVideoPlaying()) return;
+        if (handleVideoKey(dojaKey, eventType, false)) return;
         if (!isKeypadGroupEnabled(keyGroup(dojaKey))) {
             return;
         }
@@ -924,7 +926,7 @@ public final class DoJaRuntime {
     }
 
     public void dispatchHostSoftKey(int softKey, int eventType) {
-        if (isVideoPlaying()) return;
+        if (handleVideoKey(softKey, eventType, true)) return;
         Frame frame = currentFrame;
         if (frame == null) {
             return;
@@ -940,6 +942,32 @@ public final class DoJaRuntime {
                 requestRender(currentCanvas);
             }
         });
+    }
+
+    private boolean handleVideoKey(int key, int eventType, boolean softKey) {
+        int identity = softKey ? key ^ 0x40000000 : key;
+        if (videoConsumedKeys.contains(identity)) {
+            if (eventType == Display.KEY_RELEASED_EVENT) videoConsumedKeys.remove(identity);
+            return true;
+        }
+        DesktopVideoPlayback playback = videoPlayback;
+        if (playback == null) return false;
+        if (eventType == Display.KEY_PRESSED_EVENT) {
+            videoConsumedKeys.add(identity);
+            DesktopVideoPlayback.Result result = softKey
+                    ? switch (key) {
+                        case Frame.SOFT_KEY_1 -> DesktopVideoPlayback.Result.STOPPED;
+                        case Frame.SOFT_KEY_2 -> DesktopVideoPlayback.Result.NEXT_SELECTED;
+                        default -> null;
+                    }
+                    : switch (key) {
+                        case Display.KEY_SELECT, Display.KEY_CLEAR, Display.KEY_0 -> DesktopVideoPlayback.Result.STOPPED;
+                        case Display.KEY_RIGHT -> DesktopVideoPlayback.Result.NEXT_SELECTED;
+                        default -> null;
+                    };
+            if (result != null) playback.finish(result);
+        }
+        return true;
     }
 
     public InputStream openResourceStream(String path) throws IOException {

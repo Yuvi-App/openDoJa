@@ -174,6 +174,7 @@ final class _OptionalDeviceSupport {
                 return switch (result) {
                     case COMPLETED -> MediaPlayer.STATUS_COMPLETED;
                     case STOPPED -> MediaPlayer.STATUS_STOPPED;
+                    case NEXT_SELECTED -> MediaPlayer.STATUS_NEXT_SELECTED;
                     case FAILED -> MediaPlayer.STATUS_FAILED;
                 };
             }
