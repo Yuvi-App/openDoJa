@@ -84,7 +84,10 @@ final class FueTrekSampler implements Sampler, MLDRawExtBHandler {
     @Override
     public boolean isFinished() {
         for (Voice voice : voiceSlots) {
-            if (voice != null) {
+            // Native descriptors can stay allocated in a zero-level sustain after the
+            // sequence ends. They have no audible tail, but must remain available for
+            // later controller/preset updates while a sequence is still running.
+            if (voice != null && voice.envA.hasPendingOutput()) {
                 return false;
             }
         }
@@ -3068,6 +3071,13 @@ final class FueTrekSampler implements Sampler, MLDRawExtBHandler {
             valueE = template.envAE << 10;
             state = 1;
             output = 0;
+        }
+
+        boolean hasPendingOutput() {
+            if (state == 0) return false;
+            // Attack/decay and release may be momentarily silent and still produce
+            // more output. Only settled zero sustain has no future envelope output.
+            return state != 5 || value0 != 0 || value2 != 0 || value4 != 0 || output != 0;
         }
 
         int step(int controlCounter, ModState modState) {
