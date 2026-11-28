@@ -26,6 +26,10 @@ public final class HostKeybindProfileProbe {
                 "A should map to left soft key by default");
         check(defaults.keyboardActionsByKeyCode().get(KeyEvent.VK_S) == HostControlAction.SOFT_KEY_RIGHT,
                 "S should map to right soft key by default");
+        check(defaults.keyboardActionsByKeyCode().get(KeyEvent.VK_F3) == HostControlAction.SOFT_KEY_3,
+                "F3 should reach STAR softkey 3");
+        check(defaults.keyboardActionsByKeyCode().get(KeyEvent.VK_F4) == HostControlAction.SOFT_KEY_4,
+                "F4 should reach STAR softkey 4");
         check(defaults.keyboardActionsByKeyCode().get(KeyEvent.VK_NUMPAD7) == HostControlAction.DIGIT_7,
                 "NumPad 7 should map to Digit 7 by default");
     }
