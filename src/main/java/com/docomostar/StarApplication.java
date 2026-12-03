@@ -105,7 +105,13 @@ public abstract class StarApplication extends IApplication {
         return STAR_FACESTATE_FULL_NORMAL;
     }
 
+    /** Desktop compatibility stub: the application continues running. */
     public void suspend() {
+        return;
+    }
+
+    /** Desktop compatibility stub: no wake-up timer is needed when suspend() is a no-op. */
+    public void setWakeupTimer(long millis) {
         return;
     }
 

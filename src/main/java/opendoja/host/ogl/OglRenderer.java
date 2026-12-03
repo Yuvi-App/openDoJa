@@ -1088,6 +1088,11 @@ public final void glGetIntegerv(int pname, int[] params) {
         case GraphicsOGL.GL_ACTIVE_TEXTURE -> params[0] = GraphicsOGL.GL_TEXTURE0 + ogl.activeTextureIndex;
         case GraphicsOGL.GL_CLIENT_ACTIVE_TEXTURE -> params[0] = ogl.clientActiveTexture;
         case GraphicsOGL.GL_TEXTURE_BINDING_2D -> params[0] = ogl.activeTextureUnit().boundTextureId;
+        case GraphicsOGL.GL_VIEWPORT -> {
+            if (params.length < 4) throw new IllegalArgumentException("params");
+            params[0] = ogl.viewportX; params[1] = ogl.viewportY;
+            params[2] = ogl.viewportWidth; params[3] = ogl.viewportHeight;
+        }
         case GraphicsOGL.GL_SCISSOR_BOX -> {
             if (params.length < 4) throw new IllegalArgumentException("params");
             params[0] = ogl.scissorX; params[1] = ogl.scissorY;
@@ -1873,6 +1878,8 @@ void prepareSoftwareDraw() {
     softwareTexture1 = unit1.enabled(ogl.textures) && !preservesPreviousColor(unit1) ? unit1.boundTexture(ogl.textures) : null;
     softwareSample0 = softwareTexture0 != null && usesTextureSample(unit0);
     softwareSample1 = softwareTexture1 != null && usesTextureSample(unit1);
+    unit0.packedModulate = isTexturePreviousModulate(unit0);
+    unit1.packedModulate = isTexturePreviousModulate(unit1);
     int reference = Float.floatToIntBits(ogl.alphaRef);
     if (softwareAlphaFunction != ogl.alphaFunc || softwareAlphaReference != reference
             || softwareAlphaEnabled != ogl.alphaTestEnabled) {
@@ -1939,7 +1946,7 @@ static final class SpriteScratch {
     int[] left = new int[0], right = new int[0], weight = new int[0];
     int[] colors = new int[0], rowGeneration = new int[0];
     java.lang.ref.WeakReference<OglTexture> cachedTexture;
-    int generation, revision, columns, rows, primary, filterMin, filterMag, wrapS, wrapT, textureWidth, textureHeight, format;
+    int generation, revision, columns, rows, primary, filterMin, filterMag, wrapS, wrapT, textureWidth, textureHeight, format, textureFunction;
     long originU, originV, extentX, extentY;
     float u0, v0, u1, v1;
 
@@ -1948,17 +1955,17 @@ static final class SpriteScratch {
         left = new int[count]; right = new int[count]; weight = new int[count];
     }
 
-    boolean cacheRows(OglTexture texture, int color, int count, int height, long startU, long startV,
+    boolean cacheRows(OglTexture texture, int color, int function, int count, int height, long startU, long startV,
                       long width, long depth, float leftU, float topV, float rightU, float bottomV) {
         if (texture == null || height <= 0 || (long) count * height > MAX_CACHED_PIXELS) return false;
         boolean sameTexture = cachedTexture != null && cachedTexture.get() == texture;
         if (sameTexture && textureWidth == texture.width && textureHeight == texture.height && format == texture.baseFormat
-                && revision == texture.uploadRevision && columns == count && rows == height && primary == color
+                && revision == texture.uploadRevision && columns == count && rows == height && primary == color && textureFunction == function
                 && filterMin == texture.minFilter && filterMag == texture.magFilter && wrapS == texture.wrapS && wrapT == texture.wrapT
                 && originU == startU && originV == startV && extentX == width && extentY == depth
                 && u0 == leftU && v0 == topV && u1 == rightU && v1 == bottomV) return true;
         if (!sameTexture) cachedTexture = new java.lang.ref.WeakReference<>(texture);
-        revision = texture.uploadRevision; columns = count; rows = height; primary = color;
+        revision = texture.uploadRevision; columns = count; rows = height; primary = color; textureFunction = function;
         textureWidth = texture.width; textureHeight = texture.height; format = texture.baseFormat;
         filterMin = texture.minFilter; filterMag = texture.magFilter; wrapS = texture.wrapS; wrapT = texture.wrapT;
         originU = startU; originV = startV; extentX = width; extentY = depth;
@@ -1972,14 +1979,15 @@ static final class SpriteScratch {
 
 boolean drawSoftwareSprite(RasterVertex[] vertices, int[] pixels, float[] depth, Rectangle clip,
                             int width, int height, SpriteScratch scratch) {
+    OglTextureUnit unit = ogl.textureUnits[0];
     RasterVertex a = vertices[0], b = vertices[1], c = vertices[2], d = vertices[3];
     long ax = Math.round((double) a.x * 256), ay = Math.round((double) a.y * 256);
     long bx = Math.round((double) b.x * 256), by = Math.round((double) b.y * 256);
     long cx = Math.round((double) c.x * 256), cy = Math.round((double) c.y * 256);
     long dx = Math.round((double) d.x * 256), dy = Math.round((double) d.y * 256);
-    if (ogl.cullFaceEnabled || (ogl.lightingEnabled() && ogl.lightModelTwoSide)
+    if ((ogl.lightingEnabled() && ogl.lightModelTwoSide)
             || (ogl.depthEnabled() && ogl.depthFunc != GraphicsOGL.GL_ALWAYS)
-            || softwareTexture1 != null || (softwareTexture0 != null && ogl.textureUnits[0].textureEnvMode != GraphicsOGL.GL_MODULATE)
+            || softwareTexture1 != null || (softwareTexture0 != null && unit.textureEnvMode != GraphicsOGL.GL_MODULATE && !unit.packedModulate)
             || a.color != b.color || a.color != c.color || a.color != d.color
             || a.reciprocalW != b.reciprocalW || a.reciprocalW != c.reciprocalW || a.reciprocalW != d.reciprocalW
             || a.depth != b.depth || a.depth != c.depth || a.depth != d.depth
@@ -1988,6 +1996,7 @@ boolean drawSoftwareSprite(RasterVertex[] vertices, int[] pixels, float[] depth,
             || a.clipW <= 0 || b.clipW <= 0 || c.clipW <= 0 || d.clipW <= 0
             || ((clipCode(a) | clipCode(b) | clipCode(c) | clipCode(d)) & 48) != 0) return false;
     if (ax == cx || ay == by) return false;
+    if (isCulled(a, b, c)) return true;
     long leftBound = Math.max(ogl.viewportX, (Math.min(ax, cx) + 127) >> 8);
     long rightBound = Math.min((long) ogl.viewportX + ogl.viewportWidth - 1, (Math.max(ax, cx) - 129) >> 8);
     long topBound = Math.max((long) height - ogl.viewportY - ogl.viewportHeight, (Math.min(ay, by) + 127) >> 8);
@@ -2043,7 +2052,8 @@ boolean drawSoftwareSprite(RasterVertex[] vertices, int[] pixels, float[] depth,
     }
     long firstRow = (Math.min(ay, by) + 127) >> 8;
     long rowCount = ((Math.max(ay, by) - 129) >> 8) - firstRow + 1;
-    boolean cache = rowCount <= Integer.MAX_VALUE && scratch.cacheRows(texture, primary, columns, (int) rowCount,
+    int textureFunction = unit.packedModulate ? (unit.rgbScale << 8) | unit.alphaScale : 0;
+    boolean cache = rowCount <= Integer.MAX_VALUE && scratch.cacheRows(texture, primary, textureFunction, columns, (int) rowCount,
             (long) left * 256 + 128 - ax, firstRow * 256 + 128 - ay, cx - ax, by - ay, a.u, a.v, c.u, b.v);
     for (int y = top; y <= bottom; y++, v += stepV) {
         int cacheRow = cache ? (int) (y - firstRow) : 0;
@@ -2072,7 +2082,8 @@ boolean drawSoftwareSprite(RasterVertex[] vertices, int[] pixels, float[] depth,
                     color = OglTexture.bilinearColor(texture.pixels[row0 + l], texture.pixels[row0 + r],
                             texture.pixels[row1 + l], texture.pixels[row1 + r], scratch.weight[x], weightY);
                 } else color = texture.pixels[row0 + l];
-                if (primary != 0xFFFFFFFF) color = applyModulateTextureFunction(primary, color, texture.baseFormat);
+                if (unit.packedModulate) color = applyScaledModulateTextureFunction(primary, color, texture.baseFormat, unit.rgbScale, unit.alphaScale);
+                else if (primary != 0xFFFFFFFF) color = applyModulateTextureFunction(primary, color, texture.baseFormat);
             }
             if (cache && !cached) scratch.colors[cacheOffset + x] = color;
             if (!softwareAlphaPass[color >>> 24]) continue;
@@ -2633,6 +2644,9 @@ private int applyTextureEnvironment(OglTextureUnit unit, int primaryColor, int p
         if (previousColor == 0xFFFFFFFF && baseFormat == GraphicsOGL.GL_RGBA) return sampledColor;
         return applyModulateTextureFunction(previousColor, sampledColor, baseFormat);
     }
+    if (unit.packedModulate) {
+        return applyScaledModulateTextureFunction(previousColor, sampledColor, baseFormat, unit.rgbScale, unit.alphaScale);
+    }
     if (unit.textureEnvMode == GraphicsOGL.GL_COMBINE && unit.rgbScale == 1 && unit.alphaScale == 1
             && addsConstantRgb(unit) && addsConstantAlpha(unit)) {
         return addPackedColors(previousColor, unit.textureEnvColor);
@@ -2710,6 +2724,39 @@ private int applyModulateTextureFunction(int primaryColor, int sampledColor, int
                         | (modulateColorChannel(primaryGreen, sampledGreen) << 8)
                         | modulateColorChannel(primaryBlue, sampledBlue);
     };
+}
+
+/** The common Eruption combine state is texture * previous, with an RGB scale of two. */
+private static boolean isTexturePreviousModulate(OglTextureUnit unit) {
+    return unit.textureEnvMode == GraphicsOGL.GL_COMBINE
+            && unit.combineRgb == GraphicsOGL.GL_MODULATE && unit.combineAlpha == GraphicsOGL.GL_MODULATE
+            && unit.operandRgb[0] == GraphicsOGL.GL_SRC_COLOR && unit.operandRgb[1] == GraphicsOGL.GL_SRC_COLOR
+            && unit.operandAlpha[0] == GraphicsOGL.GL_SRC_ALPHA && unit.operandAlpha[1] == GraphicsOGL.GL_SRC_ALPHA
+            && texturePreviousPair(unit.srcRgb) && texturePreviousPair(unit.srcAlpha);
+}
+
+private static boolean texturePreviousPair(int[] sources) {
+    return (sources[0] == GraphicsOGL.GL_TEXTURE && sources[1] == GraphicsOGL.GL_PREVIOUS)
+            || (sources[1] == GraphicsOGL.GL_TEXTURE && sources[0] == GraphicsOGL.GL_PREVIOUS);
+}
+
+private static int applyScaledModulateTextureFunction(int previous, int sampled, int baseFormat, int rgbScale, int alphaScale) {
+    // COMBINE expands missing texture components differently from fixed MODULATE.
+    int texture = switch (baseFormat) {
+        case GraphicsOGL.GL_ALPHA -> sampled & 0xff000000;
+        case GraphicsOGL.GL_RGB -> sampled | 0xff000000;
+        case GraphicsOGL.GL_LUMINANCE -> 0xff000000 | (((sampled >>> 16) & 255) * 0x010101);
+        case GraphicsOGL.GL_LUMINANCE_ALPHA -> (sampled & 0xff000000) | (((sampled >>> 16) & 255) * 0x010101);
+        default -> sampled;
+    };
+    return (scaledModulateChannel(previous >>> 24, texture >>> 24, alphaScale) << 24)
+            | (scaledModulateChannel((previous >>> 16) & 255, (texture >>> 16) & 255, rgbScale) << 16)
+            | (scaledModulateChannel((previous >>> 8) & 255, (texture >>> 8) & 255, rgbScale) << 8)
+            | scaledModulateChannel(previous & 255, texture & 255, rgbScale);
+}
+
+private static int scaledModulateChannel(int first, int second, int scale) {
+    return Math.min(255, (first * second * scale + 127) / 255);
 }
 
 private int applyDecalTextureFunction(float pr, float pg, float pb, float pa,
@@ -3697,6 +3744,7 @@ static final class OglTextureUnit {
     int textureEnvColor;
     int rgbScale = 1;
     int alphaScale = 1;
+    boolean packedModulate;
     float currentU, currentV, currentR;
     float currentQ = 1f;
 

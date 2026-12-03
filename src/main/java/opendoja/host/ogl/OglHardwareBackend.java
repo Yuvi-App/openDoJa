@@ -53,6 +53,9 @@ final class OglHardwareBackend {
     private int resolveTextureWidth = -1;
     private int resolveTextureHeight = -1;
     private volatile int[] lastHardwareSnapshot;
+    private int[] hardwareSnapshotScratch;
+    private final Object overlaySnapshotLock = new Object();
+    private int[] overlaySnapshotBuffer;
     private int[] outsideLockOverlaySnapshot;
     private Rectangle outsideLockOverlayBounds;
 
@@ -143,11 +146,16 @@ final class OglHardwareBackend {
         withContext(gl -> {
             gl.glFlush();
             readBackColorBuffer(gl);
-            int[] currentHardwareSnapshot = copySurfacePixels(owner.host().surface().image());
-            reapplyOutsideLockOverlay(lastHardwareSnapshot, outsideLockOverlaySnapshot);
+            // Preserve the preceding GPU frame until overlay comparison finishes;
+            int[] previousHardwareSnapshot = lastHardwareSnapshot;
+            int[] currentHardwareSnapshot = copySurfacePixels(owner.host().surface().image(), hardwareSnapshotScratch);
+            synchronized (overlaySnapshotLock) {
+                reapplyOutsideLockOverlay(previousHardwareSnapshot, outsideLockOverlaySnapshot);
+            }
             readbackPending = false;
             surfaceDirty = false;
             lastHardwareSnapshot = currentHardwareSnapshot;
+            hardwareSnapshotScratch = previousHardwareSnapshot;
             return true;
         });
     }
@@ -172,13 +180,16 @@ final class OglHardwareBackend {
     }
 
     void onPresentedSoftwareOverlay(Rectangle bounds) {
-        outsideLockOverlaySnapshot = copySurfacePixels(owner.host().surface().image());
-        Rectangle surfaceBounds = new Rectangle(0, 0, owner.host().surface().width(), owner.host().surface().height());
-        if (bounds != null) {
-            outsideLockOverlayBounds = bounds.intersection(surfaceBounds);
-        } else {
-            Rectangle clip = owner.host().delegate().getClipBounds();
-            outsideLockOverlayBounds = clip == null ? surfaceBounds : clip.intersection(surfaceBounds);
+        synchronized (overlaySnapshotLock) {
+            overlaySnapshotBuffer = copySurfacePixels(owner.host().surface().image(), overlaySnapshotBuffer);
+            outsideLockOverlaySnapshot = overlaySnapshotBuffer;
+            Rectangle surfaceBounds = new Rectangle(0, 0, owner.host().surface().width(), owner.host().surface().height());
+            if (bounds != null) {
+                outsideLockOverlayBounds = bounds.intersection(surfaceBounds);
+            } else {
+                Rectangle clip = owner.host().delegate().getClipBounds();
+                outsideLockOverlayBounds = clip == null ? surfaceBounds : clip.intersection(surfaceBounds);
+            }
         }
         surfaceDirty = true;
     }
@@ -247,8 +258,12 @@ final class OglHardwareBackend {
         surfaceDirty = true;
         readbackPending = false;
         lastHardwareSnapshot = null;
-        outsideLockOverlaySnapshot = null;
-        outsideLockOverlayBounds = null;
+        hardwareSnapshotScratch = null;
+        synchronized (overlaySnapshotLock) {
+            overlaySnapshotBuffer = null;
+            outsideLockOverlaySnapshot = null;
+            outsideLockOverlayBounds = null;
+        }
     }
 
     private boolean withContext(HardwareGlCall call) {
@@ -618,8 +633,10 @@ final class OglHardwareBackend {
     }
 
     private void clearOutsideLockOverlay() {
-        outsideLockOverlaySnapshot = null;
-        outsideLockOverlayBounds = null;
+        synchronized (overlaySnapshotLock) {
+            outsideLockOverlaySnapshot = null;
+            outsideLockOverlayBounds = null;
+        }
     }
 
     private void applyClipState(GL2 gl) {
@@ -1125,9 +1142,11 @@ final class OglHardwareBackend {
         return buffer;
     }
 
-    private static int[] copySurfacePixels(BufferedImage image) {
+    private static int[] copySurfacePixels(BufferedImage image, int[] reusable) {
         int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
-        return Arrays.copyOf(pixels, pixels.length);
+        int[] snapshot = reusable != null && reusable.length == pixels.length ? reusable : new int[pixels.length];
+        System.arraycopy(pixels, 0, snapshot, 0, pixels.length);
+        return snapshot;
     }
 
     private static TextureUpload toTextureUpload(OglRenderer.OglTexture texture, boolean flipVertically,

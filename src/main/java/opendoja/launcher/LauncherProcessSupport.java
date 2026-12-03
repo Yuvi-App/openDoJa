@@ -92,7 +92,7 @@ final class LauncherProcessSupport {
 
     private void appendLauncherSettings(List<String> command, LauncherSettings settings, Set<String> overriddenProperties) {
         if (settings == null) {
-            return;
+            settings = new JamLaunchService().loadSettings();
         }
         appendProperty(command, overriddenProperties, OpenDoJaLaunchArgs.HOST_SCALE, settings.hostScale());
         appendProperty(command, overriddenProperties, OpenDoJaLaunchArgs.DISPLAY_ROTATION, settings.displayRotation());
@@ -148,7 +148,7 @@ final class LauncherProcessSupport {
         command.add("-Dfile.encoding=" + fileEncoding);
     }
 
-    private Path resolveLauncherArtifact() throws IOException {
+    static Path resolveLauncherArtifact() throws IOException {
         try {
             URL location = OpenDoJaLauncher.class.getProtectionDomain().getCodeSource().getLocation();
             if (location != null) {

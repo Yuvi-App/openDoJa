@@ -38,6 +38,11 @@ public final class MldEndEventLiveOutputProbe {
         if (endEvents != 1) {
             throw new AssertionError(label + " expected exactly one EVENT_END but saw " + endEvents);
         }
+        player.getEvents();
+        invokeQueueEndEventIfReady(player);
+        if (countEndEvents(player) != 0) {
+            throw new AssertionError("Consumed EVENT_END was emitted again");
+        }
     }
 
     private static MLDPlayer allocatePlayer(boolean synthLive,

@@ -41,7 +41,8 @@ public final class DesktopVideoPlaybackProbe {
                 graphics.unlock(false);
             });
             Thread timer = worker("video-probe-timer", failure, () -> runtime.dispatchTimerEvent(canvas, 123));
-            runtime.dispatchSyntheticKey(Display.KEY_SELECT, Display.KEY_PRESSED_EVENT);
+            runtime.dispatchSyntheticKey(Display.KEY_5, Display.KEY_PRESSED_EVENT);
+            runtime.dispatchSyntheticKey(Display.KEY_5, Display.KEY_RELEASED_EVENT);
             Thread.sleep(200);
             check(game.isAlive(), "Video call returned before EOF");
             check(direct.isAlive() && timer.isAlive(), "Rendering/timer advanced during video");

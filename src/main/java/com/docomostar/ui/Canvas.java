@@ -41,6 +41,17 @@ public abstract class Canvas extends Frame {
             Canvas.this.paint(starGraphics);
         }
         @Override public void processEvent(int type, int param) { Canvas.this.processEvent(type, param); }
+        @Override public void processSoftKeyEvent(int type, int key) {
+            int handsetKey = switch (key) {
+                case Frame.SOFT_KEY_1 -> Display.KEY_SOFT1;
+                case Frame.SOFT_KEY_2 -> Display.KEY_SOFT2;
+                case Frame.SOFT_KEY_3 -> Display.KEY_SOFT3;
+                case Frame.SOFT_KEY_4 -> Display.KEY_SOFT4;
+                default -> -1;
+            };
+            var runtime = opendoja.host.DoJaRuntime.current();
+            if (handsetKey >= 0 && runtime != null) runtime.dispatchSyntheticKey(handsetKey, type);
+        }
         @Override public void processIMEEvent(int type, String text) { Canvas.this.processIMEEvent(type, text); }
     }
 }

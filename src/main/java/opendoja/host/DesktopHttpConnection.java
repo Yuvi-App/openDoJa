@@ -22,6 +22,10 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     private boolean userAgentProvidedByGame;
     private boolean requestLogged;
     private boolean responseLogged;
+    private ByteArrayOutputStream requestBody;
+    private OutputStream requestOutputStream;
+    private boolean requestOutputClosed;
+    private boolean requestSent;
 
     public DesktopHttpConnection(URL url, int mode, boolean timeouts) {
         this.url = rewriteOutboundUrl(url);
@@ -32,9 +36,7 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     @Override
     public void connect() throws IOException {
         try {
-            ensureConnection();
-            logRequestIfNeeded();
-            connection.connect();
+            sendRequest();
         } catch (IOException exception) {
             OpenDoJaLog.warn(DesktopHttpConnection.class, "HTTP connect failed " + requestSummary(), exception);
             throw translate(exception);
@@ -50,6 +52,7 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
                 http(() -> { responseInputStream.close(); return null; });
             }
         } finally {
+            requestBody = null;
             if (connection != null) connection.disconnect();
         }
     }
@@ -57,8 +60,7 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     @Override
     public InputStream openInputStream() throws IOException {
         try {
-            ensureConnection();
-            logRequestIfNeeded();
+            sendRequest();
             if (star) responseCode = connection.getResponseCode();
             if (responseInputStream == null) {
                 responseInputStream = normalizeResponseInputStream(connection.getInputStream());
@@ -80,10 +82,25 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     public OutputStream openOutputStream() throws IOException {
         try {
             ensureConnection();
+            if (requestSent) throw new ProtocolException("HTTP request already sent");
             connection.setDoOutput(true);
-            logRequestIfNeeded();
-            OutputStream stream = maybeWrapOutputStream(connection.getOutputStream());
-            return star ? starOutput(stream) : stream;
+            if (requestOutputStream == null) {
+                requestBody = new ByteArrayOutputStream();
+                OutputStream stream = maybeWrapOutputStream(new OutputStream() {
+                    private void checkWritable() throws IOException {
+                        if (closed || requestOutputClosed) throw new IOException("Stream closed");
+                        if (requestSent) throw new ProtocolException("HTTP request already sent");
+                    }
+
+                    @Override public void write(int b) throws IOException { checkWritable(); requestBody.write(b); }
+                    @Override public void write(byte[] b, int off, int len) throws IOException { checkWritable(); requestBody.write(b, off, len); }
+                    @Override public void flush() throws IOException { checkWritable(); }
+                    @Override public void close() { requestOutputClosed = true; }
+                });
+                requestOutputStream = star ? starOutput(stream) : stream;
+            }
+            if (requestOutputClosed) throw new IOException("Stream closed");
+            return requestOutputStream;
         } catch (IOException exception) {
             OpenDoJaLog.warn(DesktopHttpConnection.class, "HTTP openOutputStream failed " + requestSummary(), exception);
             throw translate(exception);
@@ -102,10 +119,13 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
 
     @Override
     public void setRequestMethod(String method) throws IOException {
-        this.requestMethod = method;
-        if (connection != null) {
-            http(() -> { connection.setRequestMethod(method); return null; });
-        }
+        http(() -> {
+            ensureConnection();
+            if (requestSent) throw new ProtocolException("HTTP request already sent");
+            connection.setRequestMethod(method);
+            requestMethod = method;
+            return null;
+        });
     }
 
     @Override
@@ -113,15 +133,18 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
         if (isUserAgentHeader(key)) {
             userAgentProvidedByGame = true;
         }
-        http(() -> { ensureConnection(); return null; });
-        connection.setRequestProperty(key, OpenDoJaIdentity.replaceDefaultUserIdToken(value));
+        http(() -> {
+            ensureConnection();
+            if (requestSent) throw new ProtocolException("HTTP request already sent");
+            connection.setRequestProperty(key, OpenDoJaIdentity.replaceDefaultUserIdToken(value));
+            return null;
+        });
     }
 
     @Override
     public int getResponseCode() throws IOException {
         try {
-            ensureConnection();
-            logRequestIfNeeded();
+            sendRequest();
             int code = connection.getResponseCode();
             responseCode = code;
             logResponseIfNeeded(code);
@@ -134,13 +157,13 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
 
     @Override
     public String getResponseMessage() throws IOException {
-        return http(() -> { ensureConnection(); return connection.getResponseMessage(); });
+        return http(() -> { sendRequest(); return connection.getResponseMessage(); });
     }
 
     @Override
     public String getHeaderField(String name) {
         try {
-            ensureConnection();
+            sendRequest();
             return connection.getHeaderField(name);
         } catch (IOException e) {
             return null;
@@ -150,7 +173,7 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     @Override
     public long getDate() {
         try {
-            ensureConnection();
+            sendRequest();
             return connection.getDate();
         } catch (IOException e) {
             return 0L;
@@ -160,7 +183,7 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     @Override
     public long getExpiration() {
         try {
-            ensureConnection();
+            sendRequest();
             return connection.getExpiration();
         } catch (IOException e) {
             return 0L;
@@ -170,7 +193,7 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     @Override
     public long getLastModified() {
         try {
-            ensureConnection();
+            sendRequest();
             return connection.getLastModified();
         } catch (IOException e) {
             return 0L;
@@ -188,7 +211,7 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     @Override
     public String getType() {
         try {
-            ensureConnection();
+            sendRequest();
             return connection.getContentType();
         } catch (IOException e) {
             return null;
@@ -198,7 +221,7 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     @Override
     public String getEncoding() {
         try {
-            ensureConnection();
+            sendRequest();
             return connection.getContentEncoding();
         } catch (IOException e) {
             return null;
@@ -208,11 +231,29 @@ public final class DesktopHttpConnection implements HttpConnection, com.docomost
     @Override
     public long getLength() {
         try {
-            ensureConnection();
+            sendRequest();
             return connection.getContentLengthLong();
         } catch (IOException e) {
             return -1L;
         }
+    }
+
+    private void sendRequest() throws IOException {
+        ensureConnection();
+        if (requestSent) return;
+        // DoJa/STAR prepare the body before connect()
+        if (requestOutputStream != null) requestOutputStream.close();
+        requestSent = true;
+        logRequestIfNeeded();
+        if (requestBody != null) {
+            try (OutputStream output = connection.getOutputStream()) {
+                requestBody.writeTo(output);
+                output.flush();
+            } finally {
+                requestBody = null;
+            }
+        }
+        connection.connect();
     }
 
     private void ensureConnection() throws IOException {

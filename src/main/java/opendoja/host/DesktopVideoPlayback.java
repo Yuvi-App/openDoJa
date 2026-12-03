@@ -22,7 +22,7 @@ import java.util.concurrent.ExecutionException;
 
 /** Native decoding with frames composited into the existing handset display. */
 public final class DesktopVideoPlayback implements AutoCloseable {
-    public enum Result { COMPLETED, STOPPED, FAILED }
+    public enum Result { COMPLETED, STOPPED, NEXT_SELECTED, FAILED }
 
     private final DoJaRuntime runtime;
     private final byte[] data;
@@ -43,6 +43,7 @@ public final class DesktopVideoPlayback implements AutoCloseable {
         this.extension = "mp4".equals(extension) ? "mp4" : "3gp";
         this.audioEnabled = audioEnabled;
         this.positionMillis = Math.max(0L, positionMillis);
+        this.stoppedPosition = this.positionMillis;
         this.videoSize = DesktopVideoSupport.videoSize(this.data);
         this.frame = new BufferedImage(runtime.displayWidth(), runtime.displayHeight(), BufferedImage.TYPE_INT_RGB);
     }
@@ -55,7 +56,7 @@ public final class DesktopVideoPlayback implements AutoCloseable {
         EmbeddedMediaPlayer player = null;
         Path extracted = null;
         try {
-            if (completion.isDone()) return Result.STOPPED;
+            if (completion.isDone()) return completion.join();
             extracted = Files.createTempFile("opendoja-video-", "." + extension);
             Files.write(extracted, data);
             try {
@@ -91,18 +92,23 @@ public final class DesktopVideoPlayback implements AutoCloseable {
                 player.events().addMediaPlayerEventListener(new MediaPlayerEventAdapter() {
                     @Override
                     public void finished(MediaPlayer mediaPlayer) {
-                        if (frameDecoded) stoppedPosition = Math.max(stoppedPosition, lengthMillis);
-                        completion.complete(frameDecoded ? Result.COMPLETED : Result.FAILED);
+                        synchronized (completion) {
+                            if (completion.isDone()) return;
+                            if (frameDecoded) stoppedPosition = Math.max(stoppedPosition, lengthMillis);
+                            finish(frameDecoded ? Result.COMPLETED : Result.FAILED);
+                        }
                     }
 
                     @Override
                     public void error(MediaPlayer mediaPlayer) {
-                        completion.complete(Result.FAILED);
+                        finish(Result.FAILED);
                     }
 
                     @Override
                     public void timeChanged(MediaPlayer mediaPlayer, long time) {
-                        stoppedPosition = Math.max(0L, time);
+                        synchronized (completion) {
+                            if (!completion.isDone()) stoppedPosition = Math.max(positionMillis, time);
+                        }
                     }
 
                     @Override
@@ -190,6 +196,11 @@ public final class DesktopVideoPlayback implements AutoCloseable {
     /** Signals cancellation; the waiting application thread owns native resource cleanup. */
     @Override
     public void close() {
-        completion.complete(Result.STOPPED);
+        finish(Result.STOPPED);
+    }
+
+    /** Signals the waiting caller, which releases VLC away from native and UI event threads. */
+    void finish(Result result) {
+        synchronized (completion) { completion.complete(result); }
     }
 }

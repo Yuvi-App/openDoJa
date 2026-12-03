@@ -132,6 +132,7 @@ public class MLDPlayer
      * Playback events are enabled
      */
     boolean evtPlayback;
+    private boolean endEventQueued;
 
     /**
      * Sequencer has no more events
@@ -638,7 +639,12 @@ public class MLDPlayer
         if (this.finished && this.pendingFrames <= 0.0f)
         {
             if (!this.hasLiveOutput())
+            {
+                // A synth tail may finish in the previous render block, after
+                // the track's end event was processed. Publish that completion too.
+                this.queueEndEventIfReady();
                 return -1;
+            }
             // The event stream may be done while synth notes or top-level
             // resource audio are still sounding.
             this.pendingFrames = frames;
@@ -1232,6 +1238,7 @@ public class MLDPlayer
     private void rewindWholeFileSource(opendoja.audio.mld.fuetrek.FueTrekMLDPlaybackEngine engine, boolean restart)
     {
         this.tickNow = 0;
+        this.endEventQueued = false;
         for (MLDPlayerTrack track : this.tracks) {
             this.resetChannelMap(track);
             track.cuepoint = -1;
@@ -1263,6 +1270,7 @@ public class MLDPlayer
         this.tickNow = 0;
         this.setTempo(48, 125);
         this.events.clear();
+        this.endEventQueued = false;
 
         // Initialize sampler
         this.sampler.reset();
@@ -1564,14 +1572,10 @@ public class MLDPlayer
         // state and explicit-port reuse, so raising it while synth/resource
         // tail audio is still live makes short effects look "instantly done"
         // even though the backend is still draining audio.
-        if (!this.evtPlayback || !this.allTracksFinished() ||
+        if (!this.evtPlayback || this.endEventQueued || !this.allTracksFinished() ||
             this.hasLiveOutput())
             return;
-        for (int i = 0; i < this.events.size(); i++)
-        {
-            if (this.events.get(i).type == MLDPlayer.EVENT_END)
-                return;
-        }
+        this.endEventQueued = true;
         this.events.add(new MLDPlayerEvent(this.getTime(),
             MLDPlayer.EVENT_END, 0));
     }
