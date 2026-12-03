@@ -518,10 +518,11 @@ public final class MediaManager {
     static abstract class AbstractMediaResource implements MediaResource {
         private final Map<String, String> properties = new HashMap<>();
         private boolean redistributable = true;
-        private int state = MediaResource.UNUSE;
+        private volatile int state = MediaResource.UNUSE;
+        private final Set<AudioPresenter> audioPresenters = Collections.newSetFromMap(new WeakHashMap<>());
 
         @Override
-        public void use() throws ConnectionException {
+        public synchronized void use() throws ConnectionException {
             state = MediaResource.USE;
         }
 
@@ -532,12 +533,35 @@ public final class MediaManager {
 
         @Override
         public void unuse() {
-            state = MediaResource.UNUSE;
+            releaseAudio(MediaResource.UNUSE);
         }
 
         @Override
         public void dispose() {
-            state = MediaResource.DISPOSE;
+            releaseAudio(MediaResource.DISPOSE);
+        }
+
+        final synchronized boolean attachAudioPresenter(AudioPresenter presenter) {
+            if (state != MediaResource.USE) return false;
+            audioPresenters.add(presenter);
+            return true;
+        }
+
+        final synchronized void detachAudioPresenter(AudioPresenter presenter) {
+            audioPresenters.remove(presenter);
+        }
+
+        private void releaseAudio(int newState) {
+            List<AudioPresenter> attached;
+            synchronized (this) {
+                state = newState;
+                attached = new ArrayList<>(audioPresenters);
+                audioPresenters.clear();
+            }
+            // Presenter cleanup detaches from its resource; do not call it while
+            for (AudioPresenter presenter : attached) {
+                presenter.mediaResourceReleased(this);
+            }
         }
 
         @Override

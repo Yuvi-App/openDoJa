@@ -28,6 +28,37 @@ public final class D4ObjectLoader {
     private D4ObjectLoader() {
     }
 
+    /** Decode the D4 variant that stores indexed, inline MBAC figures. */
+    public static List<MbacModel> loadFigures(byte[] data) throws IOException {
+        if (data == null || data.length < 26 || data[0] != 'D' || data[1] != '4'
+                || littleShort(data, 8) != 1 || littleShort(data, 10) != 1
+                || unsigned(data[19]) != 0xFE || data[24] != 'M' || data[25] != 'B') {
+            return null;
+        }
+        int payloadBytes = littleInt(data, 4);
+        int count = littleShort(data, 12);
+        long end = 14L + payloadBytes;
+        if (payloadBytes < 10 || end > data.length || count <= 0 || count > payloadBytes / 10) {
+            throw new IOException("Invalid D4 figure group bounds");
+        }
+        MbacModel[] figures = new MbacModel[count];
+        int offset = 14;
+        for (int i = 0; i < count; i++) {
+            if (offset + 10L > end) throw new IOException("Truncated D4 figure record");
+            int index = littleShort(data, offset);
+            int sizeAndType = littleInt(data, offset + 2);
+            int size = sizeAndType & 0x00FFFFFF;
+            if ((sizeAndType >>> 24) != 0xFE || index < 0 || index >= count || figures[index] != null
+                    || size < 2 || offset + 10L + size > end) {
+                throw new IOException("Invalid D4 figure record");
+            }
+            figures[index] = MascotLoader.loadFigure(slice(data, offset + 10, size));
+            offset += 10 + size;
+        }
+        if (offset != end) throw new IOException("Unexpected D4 figure group payload");
+        return List.of(figures);
+    }
+
     public static DecodedGroup load(byte[] data) throws IOException {
         if (data == null || data.length < 10 || data[0] != 'D' || data[1] != '4') {
             return null;

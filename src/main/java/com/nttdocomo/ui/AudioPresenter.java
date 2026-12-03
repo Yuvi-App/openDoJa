@@ -136,6 +136,7 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
     private final Audio3D audio3D = new Audio3D(this);
     private final int explicitPort;
     private MediaResource resource;
+    private volatile MediaResource playbackResource;
     private MediaListener mediaListener;
     private SampledPCMPlayer sampledPlayer;
     private MidiEventPlayer midiEventPlayer;
@@ -279,6 +280,10 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
                 return;
             }
             activeSoundKind = prepared.kind();
+            if (!sound.attachAudioPresenter(this)) {
+                throw new UIException(UIException.ILLEGAL_STATE, "Media sound has not been use()'d");
+            }
+            playbackResource = sound;
             if (prepared.kind() == MediaManager.PreparedSound.Kind.MIDI) {
                 if (useDirectMidiPlayback(prepared, loopCount)) {
                     if (midiEventPlayer == null) {
@@ -331,6 +336,7 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
         } catch (Exception e) {
             playing = false;
             activeSoundKind = MediaManager.PreparedSound.Kind.UNKNOWN;
+            detachPlaybackResource();
             clearActivePlaybackToken(playbackToken);
             if (TRACE_AUDIO_FAILURES) {
                 OpenDoJaLog.error(AudioPresenter.class, "Audio playback failed", e);
@@ -464,6 +470,7 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
     }
 
     private void stopPlayback() {
+        detachPlaybackResource();
         playing = false;
         activeSoundKind = MediaManager.PreparedSound.Kind.UNKNOWN;
         lastMldSyncTimeMillis = Integer.MIN_VALUE;
@@ -504,6 +511,22 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
             mldPlayer.close();
             mldPlayer = null;
         }
+    }
+
+    void mediaResourceReleased(MediaResource released) {
+        if (playbackResource != released) return;
+        nextCallbackGeneration();
+        // unuse()/dispose() must stop the backend even though public stop() now
+        // rejects the released resource. Keep the notification asynchronous.
+        stopPlayback();
+        notifyListenerAsync(AUDIO_STOPPED, 0);
+    }
+
+    private void detachPlaybackResource() {
+        if (playbackResource instanceof MediaManager.AbstractMediaResource tracked) {
+            tracked.detachAudioPresenter(this);
+        }
+        playbackResource = null;
     }
 
     /**
@@ -721,6 +744,7 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
             return;
         }
         clearActivePlaybackToken(playbackToken);
+        detachPlaybackResource();
         playing = false;
         lastMldSyncTimeMillis = Integer.MIN_VALUE;
         cancelSyncEvents();
@@ -732,6 +756,7 @@ public class AudioPresenter implements MediaPresenter, AutoCloseable {
             return;
         }
         clearActivePlaybackToken(playbackToken);
+        detachPlaybackResource();
         playing = false;
         lastMldSyncTimeMillis = Integer.MIN_VALUE;
         cancelSyncEvents();

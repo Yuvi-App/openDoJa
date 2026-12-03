@@ -97,6 +97,14 @@ public abstract class Object3D {
                 return new Texture(new SoftwareTexture(data, true));
             }
             if (data[0] == 'D' && data[1] == '4') {
+                var figures = D4ObjectLoader.loadFigures(data);
+                if (figures != null) {
+                    Group group = new Group();
+                    for (var model : figures) {
+                        group.addElement(new Figure(new MascotFigure(model)));
+                    }
+                    return group;
+                }
                 D4ObjectLoader.DecodedGroup loaded = D4ObjectLoader.load(data);
                 if (loaded == null) {
                     return null;
