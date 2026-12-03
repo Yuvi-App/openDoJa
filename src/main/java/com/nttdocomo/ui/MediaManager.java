@@ -172,9 +172,10 @@ public final class MediaManager {
      *
      * @param data the sound bytes
      * @return the media-sound object
+     * @throws NullPointerException if {@code data} is {@code null}
      */
     public static MediaSound getSound(byte[] data) {
-        return new BasicMediaSound(trimSoundBytes(data), null);
+        return new BasicMediaSound(trimSoundBytes(Objects.requireNonNull(data, "data")), null);
     }
 
     /**
