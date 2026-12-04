@@ -147,7 +147,7 @@ class _BitmapFont extends Font {
 
     private BufferedImage rendered(String value, int argbColor) {
         String text = Font.metricString(value);
-        RenderKey key = new RenderKey(strike, argbColor, text);
+        RenderKey key = new RenderKey(strike.height(), argbColor, text);
         synchronized (RENDER_CACHE) {
             BufferedImage cached = RENDER_CACHE.get(key);
             if (cached != null) {
@@ -372,6 +372,8 @@ class _BitmapFont extends Font {
         }
     }
 
-    private record RenderKey(Strike strike, int argbColor, String text) {
+    // A strike is uniquely selected by height. Hashing the Strike record would hash its
+    // entire code-point map on every cache lookup, including cache hits while walking.
+    private record RenderKey(int height, int argbColor, String text) {
     }
 }
