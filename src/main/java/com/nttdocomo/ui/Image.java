@@ -8,6 +8,7 @@ import opendoja.host.DesktopSurface;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -217,6 +218,7 @@ final class DesktopImage extends Image {
     private boolean originalTransparencySuppressed;
     private int alpha = 255;
     private boolean disposed;
+    private volatile TransparentRender transparentRender;
 
     DesktopImage(int width, int height) {
         this.surface = new DesktopSurface(width, height);
@@ -280,6 +282,7 @@ final class DesktopImage extends Image {
             graphics.dispose();
         }
         disposed = true;
+        transparentRender = null;
     }
 
     @Override
@@ -344,16 +347,22 @@ final class DesktopImage extends Image {
         if (!transparentEnabled) {
             return renderedSource;
         }
+        TransparentRender cached = transparentRender;
+        int keyColor = appliedTransparentColor;
+        if (!mutable && cached != null && cached.source() == renderedSource && cached.color() == keyColor) {
+            return cached.image();
+        }
+        // Immutable sprite sheets keep the same keyed pixels across draws.
         BufferedImage copy = new BufferedImage(renderedSource.getWidth(), renderedSource.getHeight(), BufferedImage.TYPE_INT_ARGB);
-        for (int y = 0; y < renderedSource.getHeight(); y++) {
-            for (int x = 0; x < renderedSource.getWidth(); x++) {
-                int rgb = renderedSource.getRGB(x, y);
-                if (rgb == appliedTransparentColor) {
-                    copy.setRGB(x, y, 0);
-                } else {
-                    copy.setRGB(x, y, rgb);
-                }
+        int[] pixels = ((DataBufferInt) copy.getRaster().getDataBuffer()).getData();
+        renderedSource.getRGB(0, 0, copy.getWidth(), copy.getHeight(), pixels, 0, copy.getWidth());
+        for (int i = 0; i < pixels.length; i++) {
+            if (pixels[i] == keyColor) {
+                pixels[i] = 0;
             }
+        }
+        if (!mutable) {
+            transparentRender = new TransparentRender(renderedSource, keyColor, copy);
         }
         return copy;
     }
@@ -381,6 +390,9 @@ final class DesktopImage extends Image {
 
     private void onMutableImageDraw() {
         transparentEnabled = false;
+    }
+
+    private record TransparentRender(BufferedImage source, int color, BufferedImage image) {
     }
 
     private void registerLiveGraphics(Graphics graphics) {
