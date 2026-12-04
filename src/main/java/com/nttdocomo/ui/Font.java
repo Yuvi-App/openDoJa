@@ -527,7 +527,7 @@ public class Font {
     }
 
     private static boolean isInvisibleTextControl(int codePoint) {
-        if (codePoint == '\n' || codePoint == '\r') {
+        if (codePoint == '\n') {
             return false;
         }
         if (Character.isISOControl(codePoint)) {
