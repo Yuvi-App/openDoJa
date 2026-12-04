@@ -28,6 +28,18 @@ public final class SoftwareTexture {
         this(readAllBytes(inputStream), forModel);
     }
 
+    public static SoftwareTexture fromArgb(int width, int height, int[] pixels, boolean forModel) {
+        if (width <= 0 || height <= 0 || (long) width * height > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("width and height");
+        }
+        if (pixels == null || pixels.length < width * height) {
+            throw new IllegalArgumentException("pixels");
+        }
+        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        image.setRGB(0, 0, width, height, pixels, 0, width);
+        return new SoftwareTexture(image, null, null, !forModel, -1, forModel);
+    }
+
     public static SoftwareTexture fromIndexed(int width, int height, int[] paletteArgb, byte[] indexedPixels, boolean forModel) {
         if (width <= 0 || height <= 0) {
             throw new IllegalArgumentException("width and height must be > 0");

@@ -115,6 +115,11 @@ public final class DojaGraphics3DRenderer {
             return;
         }
         if (object instanceof Figure figure) {
+            Group geometry = _Graphics3DInternalAccess.meshGeometry(figure);
+            if (geometry != null) {
+                renderObject3DRecursive(target, geometry, objectMatrix, prepareDepthFrame);
+                return;
+            }
             MascotFigure handle = _Graphics3DInternalAccess.handle(figure);
             _Graphics3DInternalAccess.DrawableRenderState renderState = _Graphics3DInternalAccess.drawableRenderState(figure);
             prepareDepthFrame.run();

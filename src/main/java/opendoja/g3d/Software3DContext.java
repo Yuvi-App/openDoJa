@@ -580,7 +580,7 @@ public final class Software3DContext {
                     uv[i] += (i & 1) == 0 ? textureTranslateU : textureTranslateV;
                 }
             }
-            if (texture != null && verticesPerPrimitive >= 3
+            if (verticesPerPrimitive >= 3
                     && internalVertexColors
                     && colorArray != null
                     && colorArray.length >= primitive * verticesPerPrimitive + verticesPerPrimitive) {
@@ -689,11 +689,11 @@ public final class Software3DContext {
             } else {
                 if (primitiveType == 4 && vertexCount == 4) {
                     addProjectedPrimitiveQuad(projected, xs, ys, depthValues, color, avgDepth, null, null,
-                            null, projection != null, false, effectiveBlendOp, depthTest, writeDepth,
+                            vertexModulationColors, projection != null, false, effectiveBlendOp, depthTest, writeDepth,
                             fog, sphereTexture, toonShader);
                 } else {
                     addProjectedFaces(projected, xs, ys, depthValues, color, avgDepth, null, null,
-                            null, projection != null, doubleSided, false, effectiveBlendOp, depthTest,
+                            vertexModulationColors, projection != null, doubleSided, false, effectiveBlendOp, depthTest,
                             writeDepth, fog, sphereTexture, toonShader);
                 }
             }
@@ -1202,6 +1202,7 @@ public final class Software3DContext {
 
     private static void drawColoredPolygon(BufferedImage target, ProjectedPolygon polygon, Rectangle clip, float[] depthBuffer) {
         float[] depthValues = polygon.depthValues();
+        float[] vertexColors = polygon.vertexModulationColors();
         int vertexCount = java.lang.Math.min(polygon.xs().length, depthValues.length);
         if (vertexCount < 3) {
             return;
@@ -1209,6 +1210,13 @@ public final class Software3DContext {
         for (int i = 1; i < vertexCount - 1; i++) {
             drawColoredTriangle(target, clip, depthBuffer, polygon.color(), polygon.blendMode(), polygon.depthTest(),
                     polygon.depthWrite(), polygon.perspective(), polygon.fog(), polygon.sphereTexture(), polygon.toonShader(),
+                    vertexColors == null || vertexColors.length < (i + 2) * 4
+                            ? null
+                            : new float[]{
+                                    vertexColors[0], vertexColors[1], vertexColors[2], vertexColors[3],
+                                    vertexColors[i * 4], vertexColors[i * 4 + 1], vertexColors[i * 4 + 2], vertexColors[i * 4 + 3],
+                                    vertexColors[(i + 1) * 4], vertexColors[(i + 1) * 4 + 1], vertexColors[(i + 1) * 4 + 2], vertexColors[(i + 1) * 4 + 3]
+                            },
                     polygon.xs()[0], polygon.ys()[0], depthValues[0],
                     polygon.xs()[i], polygon.ys()[i], depthValues[i],
                     polygon.xs()[i + 1], polygon.ys()[i + 1], depthValues[i + 1]);
@@ -1312,6 +1320,7 @@ public final class Software3DContext {
     private static void drawColoredTriangle(BufferedImage target, Rectangle clip, float[] depthBuffer, int color, BlendOp blendOp,
                                             boolean depthTest, boolean depthWrite, boolean perspective, FogState fog,
                                             SoftwareTexture sphereTexture, ToonShaderParams toonShader,
+                                            float[] vertexColors,
                                             float x0, float y0, float d0,
                                             float x1, float y1, float d1,
                                             float x2, float y2, float d2) {
@@ -1373,7 +1382,11 @@ public final class Software3DContext {
                 if (depthTest && depth < depthBuffer[offset] - DEPTH_EPSILON) {
                     continue;
                 }
-                int shadedColor = applySphereMap(color, sphereTexture, target.getWidth(), target.getHeight(), x, y);
+                // Internal mesh colors already include object transparency; interpolate their RGBA
+                // directly so untextured meshes retain their color and soft alpha edges.
+                int vertexColor = vertexColors == null ? color
+                        : interpolateVertexModulationColor(vertexColors, perspective, w0, w1, w2, d0, d1, d2, depth);
+                int shadedColor = applySphereMap(vertexColor, sphereTexture, target.getWidth(), target.getHeight(), x, y);
                 shadedColor = applyToonShader(shadedColor, toonShader);
                 shadedColor = applyFog(shadedColor, fog, depth, perspective);
                 if (((shadedColor >>> 24) & 0xFF) <= 0) {

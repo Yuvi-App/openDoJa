@@ -1,6 +1,7 @@
 package com.nttdocomo.ui.graphics3d;
 
 import opendoja.g3d.D4ObjectLoader;
+import opendoja.g3d.D4Scene;
 import opendoja.g3d.MascotFigure;
 import opendoja.g3d.MascotLoader;
 import opendoja.g3d.SoftwareTexture;
@@ -103,6 +104,12 @@ public abstract class Object3D {
                     for (var model : figures) {
                         group.addElement(new Figure(new MascotFigure(model)));
                     }
+                    return group;
+                }
+                D4Scene scene = D4Scene.load(data);
+                if (scene != null) {
+                    Group group = new Group();
+                    for (D4Scene.Mesh mesh : scene.meshes()) group.addElement(new D4Figure(mesh));
                     return group;
                 }
                 D4ObjectLoader.DecodedGroup loaded = D4ObjectLoader.load(data);

@@ -17,6 +17,8 @@ public class Figure extends DrawableObject3D {
         this.handle = handle;
     }
 
+    Group meshGeometry() { return null; }
+
     /**
      * Sets the texture mapped onto the model data.
      *

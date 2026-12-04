@@ -84,7 +84,7 @@ public final class D4ObjectLoader {
             return null;
         }
         D4MeshArrays arrays = decodeMeshArrays(objects.get(arrayBindingId), objects);
-        if (arrays.positions == null || arrays.uvs == null) {
+        if (arrays.positions == null) {
             return null;
         }
         Transform transform = groupTransformOf(arrays);
@@ -100,7 +100,7 @@ public final class D4ObjectLoader {
         return elements.isEmpty() ? null : new DecodedGroup(transform, List.copyOf(elements));
     }
 
-    private static Map<Integer, D4Object> parseObjects(byte[] data) throws IOException {
+    static Map<Integer, D4Object> parseObjects(byte[] data) throws IOException {
         int payloadSize = littleInt(data, 4);
         int payloadEnd = 10 + payloadSize;
         if (payloadEnd < 10 || payloadEnd > data.length) {
@@ -135,7 +135,7 @@ public final class D4ObjectLoader {
                 if (size < 4 || objectOffset + 5 + size > objectEnd) {
                     throw new IOException("Invalid D4 object size");
                 }
-                int id = littleInt(data, objectOffset + 5);
+                int id = objects.size() + 1;
                 byte[] payload = slice(data, objectOffset + 9, size - 4);
                 objects.put(id, new D4Object(id, type, payload));
                 objectOffset += 5 + size;
@@ -186,7 +186,7 @@ public final class D4ObjectLoader {
         return pairs;
     }
 
-    private static D4MeshArrays decodeMeshArrays(D4Object object, Map<Integer, D4Object> objects) throws IOException {
+    static D4MeshArrays decodeMeshArrays(D4Object object, Map<Integer, D4Object> objects) throws IOException {
         List<D4Array> arrays = new ArrayList<>();
         for (int offset = 0; offset + 3 < object.payload.length; offset += 4) {
             int ref = decodePlainRef(littleInt(object.payload, offset));
@@ -256,7 +256,7 @@ public final class D4ObjectLoader {
         return new D4Array(components, values);
     }
 
-    private static D4IndexSet decodeIndexSet(D4Object object) throws IOException {
+    static D4IndexSet decodeIndexSet(D4Object object) throws IOException {
         if (object.payload.length < 17) {
             throw new IOException("Truncated D4 index set");
         }
@@ -294,7 +294,7 @@ public final class D4ObjectLoader {
         return new D4IndexSet(indices, lengths);
     }
 
-    private static D4MeshDescriptor decodeMeshDescriptor(D4Object object, Map<Integer, D4Object> objects) {
+    static D4MeshDescriptor decodeMeshDescriptor(D4Object object, Map<Integer, D4Object> objects) {
         D4Appearance appearance = decodeAppearance(object);
         int textureFlagsId = appearance.compositingModeId;
         int textureBindingId = appearance.textureId;
@@ -498,7 +498,7 @@ public final class D4ObjectLoader {
         return transform;
     }
 
-    private static D4TextureData decodeTexture(D4Object object) throws IOException {
+    static D4TextureData decodeTexture(D4Object object) throws IOException {
         if (object.payload.length < 26) {
             throw new IOException("Truncated D4 texture");
         }
@@ -507,13 +507,14 @@ public final class D4ObjectLoader {
         int height = littleInt(object.payload, 14);
         int paletteBytes = littleInt(object.payload, 18);
         int paletteOffset = 22;
-        int pixelCountOffset = paletteOffset + paletteBytes;
-        if (width <= 0 || height <= 0 || pixelCountOffset + 4 > object.payload.length) {
+        if (width <= 0 || height <= 0 || (long) width * height > Integer.MAX_VALUE
+                || paletteBytes < 0 || paletteOffset + (long) paletteBytes + 4 > object.payload.length) {
             throw new IOException("Invalid D4 texture header");
         }
+        int pixelCountOffset = paletteOffset + paletteBytes;
         int pixelCount = littleInt(object.payload, pixelCountOffset);
         int pixelOffset = pixelCountOffset + 4;
-        if (pixelCount < width * height || pixelOffset + pixelCount > object.payload.length) {
+        if (pixelCount < width * height || pixelOffset + (long) pixelCount > object.payload.length) {
             throw new IOException("Invalid D4 texture pixel data");
         }
         int entrySize = switch (marker) {
@@ -521,6 +522,21 @@ public final class D4ObjectLoader {
             case 100 -> 4;
             default -> throw new IOException("Unsupported D4 texture format");
         };
+        if (paletteBytes == 0) {
+            // D4 Image2D records without a palette store RGB/RGBA texels directly.
+            // Golf Japan uses these for the placeholder textures in its model groups.
+            int count = width * height;
+            if ((long) count * entrySize > pixelCount) {
+                throw new IOException("Truncated D4 direct-color texture");
+            }
+            int[] argb = new int[count];
+            for (int i = 0, base = pixelOffset; i < count; i++, base += entrySize) {
+                int alpha = entrySize == 4 ? unsigned(object.payload[base + 3]) : 255;
+                argb[i] = (alpha << 24) | (unsigned(object.payload[base]) << 16)
+                        | (unsigned(object.payload[base + 1]) << 8) | unsigned(object.payload[base + 2]);
+            }
+            return new D4TextureData(SoftwareTexture.fromArgb(width, height, argb, true), false);
+        }
         if (paletteBytes % entrySize != 0) {
             throw new IOException("Invalid D4 texture palette size");
         }
@@ -663,7 +679,7 @@ public final class D4ObjectLoader {
                 times, uValues, vValues);
     }
 
-    private static D4ObjectData decodeObjectData(D4Object object) {
+    static D4ObjectData decodeObjectData(D4Object object) {
         if (object == null || object.payload.length < 8) {
             return new D4ObjectData(0, new int[0]);
         }
@@ -758,30 +774,30 @@ public final class D4ObjectLoader {
         return copy;
     }
 
-    private record D4Object(int id, int type, byte[] payload) {
+    record D4Object(int id, int type, byte[] payload) {
     }
 
     private record D4Pair(int indicesId, int descriptorId) {
     }
 
-    private record D4Array(int components, int[] values) {
+    record D4Array(int components, int[] values) {
     }
 
-    private record D4MeshArrays(D4Array positions, D4Array uvs, D4Array colors,
+    record D4MeshArrays(D4Array positions, D4Array uvs, D4Array colors,
                                 float originX, float originY, float originZ,
                                 float vertexScale, float texCoordBiasU,
                                 float texCoordBiasV, float texCoordScale) {
     }
 
-    private record D4IndexSet(int[] indices, int[] lengths) {
+    record D4IndexSet(int[] indices, int[] lengths) {
     }
 
-    private record D4MeshDescriptor(D4TextureBinding textureBinding, int primitiveType, boolean textureWrapEnabled,
+    record D4MeshDescriptor(D4TextureBinding textureBinding, int primitiveType, boolean textureWrapEnabled,
                                     int blendMode, boolean depthTestEnabled, boolean depthWriteEnabled,
                                     boolean doubleSided) {
     }
 
-    private record D4TextureData(SoftwareTexture texture, boolean transparentPaletteZero) {
+    record D4TextureData(SoftwareTexture texture, boolean transparentPaletteZero) {
     }
 
     private record D4Appearance(int compositingModeId, int polygonModeId, int textureId) {
@@ -797,11 +813,11 @@ public final class D4ObjectLoader {
         private static final D4PolygonMode DEFAULT = new D4PolygonMode(true);
     }
 
-    private record D4TextureBinding(int textureId, boolean wrapS, boolean wrapT,
+    record D4TextureBinding(int textureId, boolean wrapS, boolean wrapT,
                                     TextureCoordinateTransform textureCoordinateTransform) {
     }
 
-    private record D4ObjectData(int payloadOffset, int[] animationTrackIds) {
+    record D4ObjectData(int payloadOffset, int[] animationTrackIds) {
     }
 
     public record DecodedGroup(Transform transform, List<DecodedPrimitive> elements) {

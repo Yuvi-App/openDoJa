@@ -14,6 +14,10 @@ public final class _Graphics3DInternalAccess {
         return figure.handle();
     }
 
+    public static Group meshGeometry(Figure figure) {
+        return figure.meshGeometry();
+    }
+
     public static DrawableRenderState drawableRenderState(DrawableObject3D object) {
         return new DrawableRenderState(object.blendModeValue(), object.transparencyValue());
     }

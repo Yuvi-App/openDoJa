@@ -68,7 +68,8 @@ final class _DrawableCollisionSupport {
             return;
         }
         if (object instanceof Figure figure) {
-            collectFigureTriangles(figure, transform, out);
+            if (figure.meshGeometry() != null) collectTriangles(figure.meshGeometry(), transform, out);
+            else collectFigureTriangles(figure, transform, out);
         }
     }
 
